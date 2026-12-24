@@ -468,7 +468,10 @@ pub fn unsign(path: &Path, manifest_out: Option<&Path>, overwrite: bool) -> Resu
         file.sync_all()?;
     } else {
         c2pa::jumbf_io::remove_jumbf_from_file(output.path())?;
-        File::options().write(true).open(output.path())?.sync_all()?;
+        File::options()
+            .write(true)
+            .open(output.path())?
+            .sync_all()?;
     }
 
     // A signature left behind could identify someone who asked to remove it.
@@ -810,7 +813,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(find_occurrences(&mut &b"aaaa"[..], b"aa", 3, 2).unwrap(), [0, 1, 2]);
+        assert_eq!(
+            find_occurrences(&mut &b"aaaa"[..], b"aa", 3, 2).unwrap(),
+            [0, 1, 2]
+        );
         assert_eq!(find_occurrences(&mut &b"abc"[..], b"b", 2, 1).unwrap(), [1]);
     }
 
@@ -998,7 +1004,12 @@ mod tests {
         fs::write(&real, vec![0; 2048]).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         sign(&link, Arc::new(FileKey::load(&keys).unwrap())).unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(verify(&real).unwrap().unwrap().intact);
     }
 
