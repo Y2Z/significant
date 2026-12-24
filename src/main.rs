@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use significant::{Added, FileKey, Removed, SignOptions, Trust, keys};
+use significant::{Added, DeviceKey, FileKey, Removed, SignOptions, Trust, keys};
 
 #[derive(Parser)]
 #[command(version, about = "Sign and verify media files with no sidecar files")]
@@ -143,7 +143,7 @@ fn run() -> Result<ExitCode> {
             if let Some(url) = tsa_url {
                 options = options.with_tsa_url(url.as_str());
             }
-            let key = Arc::new(key);
+            let key: Arc<dyn DeviceKey> = Arc::new(key);
             if let [file] = files.as_slice() {
                 significant::sign_with(file, key, &options)?;
                 println!("signed {}", file.display());
