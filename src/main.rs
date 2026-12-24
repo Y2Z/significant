@@ -301,7 +301,10 @@ fn verify_single(file: &Path, trust: &Trust, json: bool, require_trust: bool) ->
         return Ok(ExitCode::from(1));
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&verification_json(&result)?)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&verification_json(&result)?)?
+        );
     } else {
         print_verification(&result);
     }
