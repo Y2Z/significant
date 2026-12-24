@@ -345,23 +345,26 @@ fn exclusions_are_exactly(detailed: &Value, expected: &[Range<u64>]) -> bool {
 
 /// Returns the byte ranges the manifest occupies, or `None` if there is none.
 ///
-/// A hasher can skip these ranges to get a value that ignores the manifest.
-/// The result is not the hash of the original unsigned file: container bytes
-/// around the manifest remain, and signing may also adjust container fields.
+/// Joining these ranges yields the raw manifest bytes. A hasher that skips
+/// them ignores the manifest payload, though the result is not the hash of
+/// the original unsigned file: container bytes around the manifest (including
+/// ZIP CRCs and archive framing) remain, and signing may adjust container fields.
 ///
 /// The ranges come from the file and are not themselves proof of anything.
 /// Run [`verify`] before relying on them.
 pub fn manifest_ranges(path: &Path) -> Result<Option<Vec<Range<u64>>>> {
     let format = media_type(path)?;
-    if !is_signed(path)? {
-        return Ok(None);
-    }
     let mut file = File::open(path)?;
     if let Some(carrier) = carrier(path) {
         return Ok(carrier.read(&mut file)?.map(|(_, at)| vec![at.payload()]));
     }
 
-    let store = read_store(path, format)?;
+    let store = match c2pa::jumbf_io::load_jumbf_from_stream(format, &mut file) {
+        Ok(store) => store,
+        Err(c2pa::Error::JumbfNotFound) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    file.rewind()?;
     let found = find_occurrences(&mut file, &store, 2, SCAN_CHUNK)?;
     match found.as_slice() {
         [] => Err(Error::ManifestFragmented(path.to_path_buf())),
@@ -381,9 +384,16 @@ fn find_occurrences<R: Read>(
     chunk_size: usize,
 ) -> io::Result<Vec<u64>> {
     let mut found = Vec::new();
-    if needle.is_empty() {
+    if needle.is_empty() || limit == 0 {
         return Ok(found);
     }
+    let len = needle.len();
+    let last = len - 1;
+    let mut shift = [len; 256];
+    for (index, &byte) in needle[..last].iter().enumerate() {
+        shift[usize::from(byte)] = last - index;
+    }
+
     let mut chunk = vec![0; chunk_size];
     let mut window = Vec::new();
     let mut window_start = 0u64;
@@ -393,16 +403,24 @@ fn find_occurrences<R: Read>(
             return Ok(found);
         }
         window.extend_from_slice(&chunk[..read]);
-        for (position, candidate) in window.windows(needle.len()).enumerate() {
-            if candidate == needle {
-                found.push(window_start + position as u64);
-                if found.len() == limit {
-                    return Ok(found);
+        if window.len() >= len {
+            let end = window.len() - len;
+            let mut position = 0;
+            while position <= end {
+                let tail = window[position + last];
+                if tail == needle[last] && window[position..position + last] == needle[..last] {
+                    found.push(window_start + position as u64);
+                    if found.len() == limit {
+                        return Ok(found);
+                    }
+                    position += 1;
+                } else {
+                    position += shift[usize::from(tail)];
                 }
             }
         }
         // Keep just enough to match across the next chunk boundary.
-        let discard = window.len().saturating_sub(needle.len() - 1);
+        let discard = window.len().saturating_sub(last);
         window.drain(..discard);
         window_start += discard as u64;
     }
@@ -792,6 +810,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(find_occurrences(&mut &b"aaaa"[..], b"aa", 3, 2).unwrap(), [0, 1, 2]);
+        assert_eq!(find_occurrences(&mut &b"abc"[..], b"b", 2, 1).unwrap(), [1]);
     }
 
     #[cfg(feature = "mkv")]

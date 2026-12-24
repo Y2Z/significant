@@ -87,9 +87,10 @@ files inside are identical. `.tar.bz2` is not supported yet.
 bytes to get a value that ignores the manifest.
 
 That value is not the hash of the original file, because container bytes around
-the manifest remain. The ranges are also read from the file, so verify it before
-relying on them. C2PA itself may exclude more bytes than these, and MP4 uses its
-own hashing scheme, so other validators should follow the signed manifest.
+the manifest (including ZIP CRCs and archive framing) remain. The ranges are
+also read from the file, so verify it before relying on them. C2PA itself may
+exclude more bytes than these, and MP4 uses its own hashing scheme, so other
+validators should follow the signed manifest.
 
 ## Status
 
@@ -109,10 +110,10 @@ Early prototype.
 - `restore` does not work on TIFF or DNG, because signing rearranges those files.
   It refuses safely, so keep a signed copy if you need one.
 - JPEG XL files must use the container format. Bare codestreams are refused.
-- `ranges` reports an error for GIF and SVG, which do not keep a manifest in one block.
+- `ranges` reports an error for GIF, SVG, and JPEGs whose manifest exceeds one APP11 segment (~64 KiB), which do not keep a manifest in one block.
 - Verification covers the media and the signed claims. Some JUMBF box length
   fields in the manifest are not signed, so a change there is not reported.
-- MKV files with an existing Attachments element are refused unless it is last.
+- MKV files with an existing Attachments element are refused unless it is last and has no CRC-32 element, and `SeekHead` is not updated.
 
 ## Phone design
 
