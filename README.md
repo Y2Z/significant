@@ -7,6 +7,10 @@ Sign if I can't. Sign and verify media files in place, with no sidecar files.
     significant unsign video.mp4
     significant restore video.mp4
 
+`sign`, `verify`, `unsign` and `ranges` accept multiple files in one command.
+`sign` also supports `--tsa-url <URL>` for RFC 3161 timestamps, `--title <TEXT>`,
+and `--no-title` to omit the filename from the manifest.
+
 `unsign` saves the manifest as `video.mp4.c2pa`. `restore` puts it back if it
 still matches the file. The saved manifest identifies the signing device, so
 use `unsign --discard` when removing a signature for privacy.
@@ -54,12 +58,18 @@ Set `SIGNIFICANT_HOME` to use another folder, or pass `--key-dir` for one comman
 `verify` always shows the signer's fingerprint. Another key cannot reuse it, but it
 only tells you who signed if you know whose it is:
 
-    significant trust sha256:9f3a...     # trust one device
-    significant trust newsroom-ca.pem    # trust a certificate authority
-    significant verify video.mp4         # identity: trusted
+    significant id                           # show this device's fingerprint
+    significant id --export-ca > my-ca.pem   # export this device's CA cert
+    significant trust sha256:9f3a...         # trust one device
+    significant trust newsroom-ca.pem        # trust a certificate authority
+    significant trust                        # list trusted devices and authorities
+    significant untrust sha256:9f3a...       # remove a device or authority
+    significant verify video.mp4             # identity: trusted
     significant verify --require-trust video.mp4   # fails unless trusted
 
-`sign` prints a device's fingerprint when it creates the key, and `verify` shows it. A PEM file can also be a published list of
+`sign` prints a device's fingerprint when it creates the key, `id` prints it
+later, and `verify` shows the signer's fingerprint. Use `keygen --name "..."`
+to set a certificate Common Name. A PEM file can also be a published list of
 trusted authorities. The list lives in the key directory.
 
 Trust is about who signed. Whether the content is intact is checked separately.
@@ -120,9 +130,12 @@ Early prototype.
 This part is a design only. No phone implementation exists yet.
 
 A camera app would create a P-256 key in Android Keystore or the iOS Secure
-Enclave, then implement `DeviceKey`. The app returns the certificate chain and
-asks the hardware to sign each message, so the private key never leaves it.
-Signing happens right after capture, and the rest of the crate is unchanged.
+Enclave, then implement `DeviceKey` (using `keys::der_to_es256_raw` if the
+hardware API returns ASN.1 DER signatures). The app returns the certificate
+chain and asks the hardware to sign each message, so the private key never
+leaves it. Signing happens right after capture with `sign_with` and
+`SignOptions` (e.g. `DIGITAL_SOURCE_CAPTURE`, custom generator info, assertions,
+an RFC 3161 TSA URL, and `reserve_size` for large attestation chains).
 
 Proving that a real camera made a file needs hardware attestation as well.
 A stable device key also lets anyone link files signed by that device, so a
