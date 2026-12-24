@@ -529,9 +529,17 @@ fn verifying_context(trust: &Trust) -> Result<Arc<Context>> {
     let Some(authorities) = trust.authorities() else {
         return Ok(Context::new().into_shared());
     };
-    let settings = Settings::new().with_toml(&format!(
-        "[[trust.anchors]]\ntrust_kind = \"manifest\"\ntrust_anchors = \'\'\'\n{authorities}\'\'\'\n"
-    ))?;
+    let settings = Settings::new().with_json(
+        &json!({
+            "trust": {
+                "anchors": [{
+                    "trust_kind": "manifest",
+                    "trust_anchors": authorities,
+                }]
+            }
+        })
+        .to_string(),
+    )?;
     Ok(Context::new().with_settings(settings)?.into_shared())
 }
 
