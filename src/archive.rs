@@ -20,6 +20,7 @@ use std::ops::Range;
 pub const ZIP_MANIFEST_PATH: &str = "META-INF/content_credential.c2pa";
 const FRAME_NAME: &str = "significant.c2pa";
 const MAX_PAYLOAD: usize = 0xFFFF;
+const MAX_TRAILER_PAYLOAD: usize = 1024 * 1024;
 const MAX_PAYLOAD_READ: u64 = 64 * 1024 * 1024;
 const MAX_CENTRAL_DIRECTORY: u64 = 256 * 1024 * 1024;
 const BLOCK: usize = 512;
@@ -131,13 +132,22 @@ pub struct Embedded {
     kind: Kind,
 }
 
+fn max_payload(kind: Kind) -> usize {
+    match kind {
+        Kind::Zip => MAX_PAYLOAD_READ as usize,
+        Kind::Tar | Kind::TarZst => MAX_TRAILER_PAYLOAD,
+        Kind::TarGz => MAX_PAYLOAD,
+        Kind::TarXz => MAX_PAYLOAD + 1,
+    }
+}
+
 /// Adds `placeholder` to the archive.
 pub fn embed_placeholder<F: Read + Write + Seek>(
     kind: Kind,
     f: &mut F,
     placeholder: &[u8],
 ) -> Result<Embedded> {
-    if placeholder.len() > MAX_PAYLOAD {
+    if placeholder.len() > max_payload(kind) {
         return Err(ArchiveError::TooLarge(placeholder.len()));
     }
     if find(kind, f)?.is_some() {
@@ -275,7 +285,8 @@ fn frame_location(kind: Kind, start: u64, payload_len: usize) -> Embedded {
 
 fn trailer_find<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<Option<Embedded>> {
     let file_len = r.seek(SeekFrom::End(0))?;
-    let window = (frame_len(kind, MAX_PAYLOAD) as u64).min(file_len);
+    let limit = max_payload(kind);
+    let window = (frame_len(kind, limit) as u64).min(file_len);
     let base = file_len - window;
     r.seek(SeekFrom::Start(base))?;
     let mut tail = vec![0; window as usize];
@@ -287,22 +298,32 @@ fn trailer_find<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<Option<Embedded
             continue;
         }
         let candidate = &tail[position..];
-        if kind == Kind::Tar && !(base + position as u64).is_multiple_of(BLOCK as u64) {
+        let frame_start = base + position as u64;
+        if kind == Kind::Tar && (frame_start < 1024 || !frame_start.is_multiple_of(BLOCK as u64)) {
             continue;
         }
         let Some(len) = frame_payload_len(kind, candidate) else {
             continue;
         };
-        if len > MAX_PAYLOAD || frame_len(kind, len) != candidate.len() {
+        if len > limit || frame_len(kind, len) != candidate.len() {
             continue;
         }
         let offset = payload_offset(kind);
         if candidate.len() < offset + len {
             continue;
         }
-        if frame(kind, &candidate[offset..offset + len]) == candidate {
-            return Ok(Some(frame_location(kind, base + position as u64, len)));
+        if frame(kind, &candidate[offset..offset + len]) != candidate {
+            continue;
         }
+        if kind == Kind::Tar {
+            let mut eof = [0u8; 1024];
+            r.seek(SeekFrom::Start(frame_start - 1024))?;
+            r.read_exact(&mut eof)?;
+            if eof.iter().any(|byte| *byte != 0) {
+                continue;
+            }
+        }
+        return Ok(Some(frame_location(kind, frame_start, len)));
     }
     Ok(None)
 }
@@ -314,8 +335,19 @@ fn frame_marker(kind: Kind) -> Vec<u8> {
             name.push(0);
             name
         }
-        Kind::TarGz => frame(kind, b"")[..payload_offset(kind) - 5].to_vec(),
-        Kind::TarXz => frame(kind, b"")[..12].to_vec(),
+        Kind::TarGz => {
+            let mut head = vec![0x1F, 0x8B, 8, 8, 0, 0, 0, 0, 0, 0xFF];
+            head.extend_from_slice(FRAME_NAME.as_bytes());
+            head.push(0);
+            head
+        }
+        Kind::TarXz => {
+            const FLAGS: [u8; 2] = [0, 0];
+            let mut head = XZ_MAGIC.to_vec();
+            head.extend_from_slice(&FLAGS);
+            head.extend_from_slice(&crc32(&FLAGS).to_le_bytes());
+            head
+        }
         Kind::TarZst => ZSTD_SKIPPABLE.to_le_bytes().to_vec(),
         Kind::Zip => unreachable!("ZIP has no frame"),
     }
@@ -331,11 +363,14 @@ fn frame_payload_len(kind: Kind, frame: &[u8]) -> Option<usize> {
             let at = payload_offset(kind) - 4;
             Some(u16::from_le_bytes(frame.get(at..at + 2)?.try_into().ok()?) as usize)
         }
-        Kind::TarXz => {
-            let at = payload_offset(kind) - 2;
-            let size = u16::from_be_bytes(frame.get(at..at + 2)?.try_into().ok()?);
-            Some(size as usize + 1)
-        }
+        Kind::TarXz => match frame.get(24).copied()? {
+            0 => Some(0),
+            1 => {
+                let size = u16::from_be_bytes(frame.get(25..27)?.try_into().ok()?);
+                Some(size as usize + 1)
+            }
+            _ => None,
+        },
         Kind::TarZst => {
             let size = u32::from_le_bytes(frame.get(4..8)?.try_into().ok()?) as usize;
             size.checked_sub(ZSTD_TAG.len())
@@ -355,7 +390,23 @@ fn payload_offset(kind: Kind) -> usize {
 }
 
 fn frame_len(kind: Kind, payload_len: usize) -> usize {
-    frame(kind, &vec![0; payload_len]).len()
+    match kind {
+        Kind::Tar => (BLOCK + payload_len).next_multiple_of(BLOCK) + 1024,
+        Kind::TarGz => payload_offset(kind) + payload_len + 8,
+        Kind::TarXz => {
+            let unpadded = if payload_len == 0 {
+                12 + 1
+            } else {
+                12 + 1 + 2 + payload_len + 1
+            };
+            let block = unpadded.next_multiple_of(4);
+            let index_body = 1 + 1 + vli_len(unpadded as u64) + vli_len(payload_len as u64);
+            let index = index_body.next_multiple_of(4) + 4;
+            12 + block + index + 12
+        }
+        Kind::TarZst => payload_offset(kind) + payload_len,
+        Kind::Zip => unreachable!("ZIP has no frame"),
+    }
 }
 
 /// Builds the bytes appended to an archive.
@@ -420,11 +471,13 @@ fn xz_frame(payload: &[u8]) -> Vec<u8> {
     block_header.extend_from_slice(&crc32(&block_header).to_le_bytes());
 
     let mut block = block_header;
-    block.push(1);
-    let chunk = payload.len().saturating_sub(1) as u16;
-    block.extend_from_slice(&chunk.to_be_bytes());
-    block.extend_from_slice(payload);
-    if !payload.is_empty() {
+    if payload.is_empty() {
+        block.push(0);
+    } else {
+        block.push(1);
+        let chunk = (payload.len() - 1) as u16;
+        block.extend_from_slice(&chunk.to_be_bytes());
+        block.extend_from_slice(payload);
         block.push(0);
     }
     let unpadded = block.len() as u64;
@@ -458,6 +511,15 @@ fn push_vli(out: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     out.push(value as u8);
+}
+
+fn vli_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        len += 1;
+        value >>= 7;
+    }
+    len
 }
 
 // ZIP
@@ -970,5 +1032,38 @@ mod tests {
         drop(file);
         assert_eq!(std::fs::read(&path).unwrap(), sample(Kind::Zip));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn frame_len_matches_frame_output() {
+        let sizes = [0, 1, 2, 3, 4, 100, 111, 112, 113, 511, 512, 513, 16384, MAX_PAYLOAD];
+        for kind in FRAMED {
+            for size in sizes {
+                assert_eq!(
+                    frame_len(kind, size),
+                    frame(kind, &vec![0; size]).len(),
+                    "{kind:?} len={size}"
+                );
+            }
+        }
+        assert_eq!(
+            frame_len(Kind::TarXz, MAX_PAYLOAD + 1),
+            frame(Kind::TarXz, &vec![0; MAX_PAYLOAD + 1]).len()
+        );
+    }
+
+    #[test]
+    fn tar_entry_without_preceding_eof_is_not_mistaken_for_signature() {
+        let mut archive = vec![0x42; 1024];
+        archive.extend_from_slice(&tar_frame(b"ordinary file bytes"));
+        assert!(read_payload(Kind::Tar, &mut Cursor::new(archive)).unwrap().is_none());
+    }
+
+    #[test]
+    fn xz_empty_payload_round_trips() {
+        let mut c = Cursor::new(sample(Kind::TarXz));
+        let at = embed_placeholder(Kind::TarXz, &mut c, b"").unwrap();
+        let (payload, found) = read_payload(Kind::TarXz, &mut c).unwrap().unwrap();
+        assert_eq!((payload, found), (Vec::new(), at));
     }
 }
