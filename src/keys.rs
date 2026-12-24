@@ -274,7 +274,10 @@ mod tests {
     #[test]
     fn key_inspection_and_custom_name_work() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(fingerprint(dir.path()), Err(Error::KeyMissing { .. })));
+        assert!(matches!(
+            fingerprint(dir.path()),
+            Err(Error::KeyMissing { .. })
+        ));
         assert!(matches!(
             authority_pem(dir.path()),
             Err(Error::KeyMissing { .. })
@@ -285,6 +288,10 @@ mod tests {
         assert_eq!(fingerprint(dir.path()).unwrap(), id);
         let loaded = FileKey::load(dir.path()).unwrap();
         assert_eq!(loaded.fingerprint().unwrap(), id);
-        assert!(authority_pem(dir.path()).unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(
+            authority_pem(dir.path())
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
     }
 }
