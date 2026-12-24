@@ -199,7 +199,7 @@ pub struct Verification {
 }
 
 /// Options controlling the manifest produced by [`sign_with`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SignOptions {
     /// Manifest title. When `None` (and `omit_title` is `false`), defaults to
     /// the file name.
