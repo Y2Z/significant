@@ -20,7 +20,7 @@ pub mod riff;
 pub mod trust;
 
 pub use keys::{DeviceKey, FileKey};
-pub use trust::{Added, Trust};
+pub use trust::{Added, Removed, Trust};
 
 #[cfg(feature = "mkv")]
 const MKV_MIME: &str = "video/x-matroska";

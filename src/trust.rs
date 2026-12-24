@@ -27,6 +27,14 @@ pub enum Added {
     Authorities(usize),
 }
 
+/// What [`Trust::remove`] removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    Device,
+    Authorities(usize),
+    NotFound,
+}
+
 impl Trust {
     /// Loads a trust list. Missing files mean nothing is trusted.
     pub fn load(dir: &Path) -> Result<Self, Error> {
@@ -42,12 +50,7 @@ impl Trust {
     /// Saves a device fingerprint, or the authorities in a PEM file.
     pub fn add(dir: &Path, value: &str) -> Result<Added, Error> {
         fs::create_dir_all(dir)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK))?;
-        lock.lock()?;
+        let _lock = lock_dir(dir)?;
         if let Some(fingerprint) = parse_fingerprint(value) {
             if !Self::load(dir)?.devices.contains(&fingerprint) {
                 append(&dir.join(DEVICES_FILE), &format!("{fingerprint}\n"))?;
@@ -55,20 +58,7 @@ impl Trust {
             return Ok(Added::Device);
         }
 
-        let text = match fs::read_to_string(value) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Trust(format!(
-                    "{value} is not a fingerprint or a PEM file"
-                )));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let incoming = certificates(text.as_bytes())?;
-        if incoming.is_empty() {
-            return Err(Error::Trust(format!("{value} has no certificates")));
-        }
-
+        let incoming = read_pem_certs(value)?;
         let authorities_path = dir.join(AUTHORITIES_FILE);
         let existing_text = read_optional(&authorities_path)?;
         let mut seen: BTreeSet<Vec<u8>> = if existing_text.trim().is_empty() {
@@ -84,8 +74,7 @@ impl Trust {
         for der in incoming {
             unique_input.insert(der.clone());
             if seen.insert(der.clone()) {
-                let encoded = pem::encode(&pem::Pem::new("CERTIFICATE", der)).replace("\r\n", "\n");
-                bundle.push_str(&ensure_newline(encoded));
+                bundle.push_str(&encode_cert(der));
             }
         }
         if !bundle.is_empty() {
@@ -94,13 +83,93 @@ impl Trust {
         Ok(Added::Authorities(unique_input.len()))
     }
 
+    /// Removes a trusted device fingerprint, an authority certificate matching
+    /// a fingerprint, or every authority certificate found in a PEM file.
+    pub fn remove(dir: &Path, value: &str) -> Result<Removed, Error> {
+        if let Some(target) = parse_fingerprint(value) {
+            if !dir.exists() {
+                return Ok(Removed::NotFound);
+            }
+            let _lock = lock_dir(dir)?;
+            let mut devices = Self::load(dir)?.devices;
+            if devices.remove(&target) {
+                let mut text = String::new();
+                for id in &devices {
+                    text.push_str(id);
+                    text.push('\n');
+                }
+                write_atomic(dir, DEVICES_FILE, &text)?;
+                return Ok(Removed::Device);
+            }
+            let authorities_path = dir.join(AUTHORITIES_FILE);
+            let existing_text = read_optional(&authorities_path)?;
+            if existing_text.trim().is_empty() {
+                return Ok(Removed::NotFound);
+            }
+            let existing = certificates(existing_text.as_bytes())?;
+            let before = existing.len();
+            let kept: Vec<Vec<u8>> = existing
+                .into_iter()
+                .filter(|der| sha256_hex(der) != target)
+                .collect();
+            let removed = before - kept.len();
+            if removed == 0 {
+                return Ok(Removed::NotFound);
+            }
+            let bundle: String = kept.into_iter().map(encode_cert).collect();
+            write_atomic(dir, AUTHORITIES_FILE, &bundle)?;
+            return Ok(Removed::Authorities(removed));
+        }
+
+        let incoming = read_pem_certs(value)?;
+        if !dir.exists() {
+            return Ok(Removed::NotFound);
+        }
+        let _lock = lock_dir(dir)?;
+        let authorities_path = dir.join(AUTHORITIES_FILE);
+        let existing_text = read_optional(&authorities_path)?;
+        if existing_text.trim().is_empty() {
+            return Ok(Removed::NotFound);
+        }
+        let targets: BTreeSet<Vec<u8>> = incoming.into_iter().collect();
+        let existing = certificates(existing_text.as_bytes())?;
+        let before = existing.len();
+        let kept: Vec<Vec<u8>> = existing
+            .into_iter()
+            .filter(|der| !targets.contains(der))
+            .collect();
+        let removed = before - kept.len();
+        if removed == 0 {
+            return Ok(Removed::NotFound);
+        }
+        let bundle: String = kept.into_iter().map(encode_cert).collect();
+        write_atomic(dir, AUTHORITIES_FILE, &bundle)?;
+        Ok(Removed::Authorities(removed))
+    }
+
     pub fn has_device(&self, fingerprint: &str) -> bool {
         self.devices.contains(fingerprint)
+    }
+
+    /// Trusted device fingerprints, normalized to lowercase hex.
+    pub fn devices(&self) -> &BTreeSet<String> {
+        &self.devices
     }
 
     /// The authorities as a PEM bundle, if there are any.
     pub fn authorities(&self) -> Option<&str> {
         (!self.authorities.trim().is_empty()).then_some(&self.authorities)
+    }
+
+    /// SHA-256 fingerprints of every trusted authority certificate, in order.
+    pub fn authority_fingerprints(&self) -> Result<Vec<String>, Error> {
+        if self.authorities.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(certificates(self.authorities.as_bytes())?
+            .iter()
+            .map(|der| sha256_hex(der))
+            .collect())
     }
 }
 
@@ -113,10 +182,58 @@ pub fn fingerprint(chain_pem: &[u8]) -> Result<String, Error> {
     let leaf = certificates
         .first()
         .ok_or_else(|| Error::Trust("certificate chain is empty".to_owned()))?;
-    Ok(Sha256::digest(leaf)
+    Ok(sha256_hex(leaf))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect())
+        .collect()
+}
+
+fn lock_dir(dir: &Path) -> Result<fs::File, Error> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn read_pem_certs(value: &str) -> Result<Vec<Vec<u8>>, Error> {
+    let text = match fs::read_to_string(value) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Trust(format!(
+                "{value} is not a fingerprint or a PEM file"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let incoming = certificates(text.as_bytes())?;
+    if incoming.is_empty() {
+        return Err(Error::Trust(format!("{value} has no certificates")));
+    }
+    Ok(incoming)
+}
+
+fn encode_cert(der: Vec<u8>) -> String {
+    let encoded = pem::encode(&pem::Pem::new("CERTIFICATE", der)).replace("\r\n", "\n");
+    ensure_newline(encoded)
+}
+
+fn write_atomic(dir: &Path, name: &str, text: &str) -> Result<(), Error> {
+    let target = dir.join(name);
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    if let Ok(meta) = fs::metadata(&target) {
+        let _ = fs::set_permissions(temp.path(), meta.permissions());
+    }
+    temp.persist(&target).map_err(|e| Error::Io(e.error))?;
+    Ok(())
 }
 
 fn certificates(pem_text: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
@@ -227,5 +344,53 @@ mod tests {
         assert!(!saved.contains("'''"));
         assert!(!saved.contains("PRIVATE KEY"));
         assert_eq!(certificates(saved.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn devices_and_authorities_can_be_listed_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = "ef".repeat(32);
+        let ca1 = vec![1, 2, 3, 4];
+        let ca2 = vec![5, 6, 7, 8];
+        let pem1 = dir.path().join("ca1.pem");
+        let pem2 = dir.path().join("ca2.pem");
+        fs::write(&pem1, encode_cert(ca1.clone())).unwrap();
+        fs::write(&pem2, encode_cert(ca2.clone())).unwrap();
+
+        Trust::add(dir.path(), &dev).unwrap();
+        Trust::add(dir.path(), pem1.to_str().unwrap()).unwrap();
+        Trust::add(dir.path(), pem2.to_str().unwrap()).unwrap();
+
+        let trust = Trust::load(dir.path()).unwrap();
+        assert_eq!(trust.devices().len(), 1);
+        assert!(trust.devices().contains(&dev));
+        let auth_ids = trust.authority_fingerprints().unwrap();
+        assert_eq!(auth_ids, vec![sha256_hex(&ca1), sha256_hex(&ca2)]);
+
+        // Remove device by fingerprint
+        assert_eq!(
+            Trust::remove(dir.path(), &format!("sha256:{dev}")).unwrap(),
+            Removed::Device
+        );
+        assert_eq!(Trust::remove(dir.path(), &dev).unwrap(), Removed::NotFound);
+
+        // Remove first authority by fingerprint, second by PEM file
+        assert_eq!(
+            Trust::remove(dir.path(), &sha256_hex(&ca1)).unwrap(),
+            Removed::Authorities(1)
+        );
+        assert_eq!(
+            Trust::remove(dir.path(), pem2.to_str().unwrap()).unwrap(),
+            Removed::Authorities(1)
+        );
+        assert_eq!(
+            Trust::remove(dir.path(), pem2.to_str().unwrap()).unwrap(),
+            Removed::NotFound
+        );
+
+        let empty = Trust::load(dir.path()).unwrap();
+        assert!(empty.devices().is_empty());
+        assert!(empty.authority_fingerprints().unwrap().is_empty());
+        assert!(empty.authorities().is_none());
     }
 }
