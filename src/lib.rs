@@ -200,23 +200,23 @@ pub fn sign(path: &Path, key: Arc<dyn DeviceKey>) -> Result<()> {
     if is_signed(path)? {
         return Err(Error::AlreadySigned(path.to_path_buf()));
     }
+    let dest = target_path(path)?;
     let context = signing_context(key)?;
     let mut builder =
         Builder::from_shared_context(&context).with_definition(definition(path, format))?;
-    let dir = parent(path);
-    let output = tempfile::NamedTempFile::new_in(dir)?;
+    let output = tempfile::NamedTempFile::new_in(parent(&dest))?;
 
     if let Some(carrier) = carrier(path) {
-        fs::copy(path, output.path())?;
+        fs::copy(&dest, output.path())?;
         let mut file = File::options().read(true).write(true).open(output.path())?;
         sign_custom(&mut builder, carrier, format, &mut file, hash_ranges)?;
     } else {
-        let mut source = File::open(path)?;
+        let mut source = File::open(&dest)?;
         let mut target = File::options().read(true).write(true).open(output.path())?;
         builder.save_to_stream(format, &mut source, &mut target)?;
         target.sync_all()?;
     }
-    replace(output, path)
+    replace(output, &dest)
 }
 
 fn hash_ranges(ranges: &[Range<u64>]) -> Vec<HashRange> {
@@ -425,18 +425,21 @@ pub fn unsign(path: &Path, manifest_out: Option<&Path>, overwrite: bool) -> Resu
     if !is_signed(path)? {
         return Ok(false);
     }
-    if let Some(out) = manifest_out {
+    let dest = target_path(path)?;
+    let saved = if let Some(out) = manifest_out {
         if out.exists() && !overwrite {
             return Err(Error::ManifestExists(out.to_path_buf()));
         }
-        let mut saved = tempfile::NamedTempFile::new_in(parent(out))?;
-        saved.write_all(&read_store(path, format)?)?;
-        saved.as_file().sync_all()?;
-        saved.persist(out).map_err(|e| Error::Io(e.error))?;
-    }
+        let mut temp = tempfile::NamedTempFile::new_in(parent(out))?;
+        temp.write_all(&read_store(path, format)?)?;
+        temp.as_file().sync_all()?;
+        Some((temp, out))
+    } else {
+        None
+    };
 
-    let output = temp_beside(path)?;
-    fs::copy(path, output.path())?;
+    let output = temp_beside(path, &dest)?;
+    fs::copy(&dest, output.path())?;
     if let Some(carrier) = carrier(path) {
         let mut file = File::options().read(true).write(true).open(output.path())?;
         carrier.remove(&mut file)?;
@@ -447,13 +450,28 @@ pub fn unsign(path: &Path, manifest_out: Option<&Path>, overwrite: bool) -> Resu
         file.sync_all()?;
     } else {
         c2pa::jumbf_io::remove_jumbf_from_file(output.path())?;
+        File::options().write(true).open(output.path())?.sync_all()?;
     }
 
     // A signature left behind could identify someone who asked to remove it.
     if is_signed(output.path())? {
         return Err(Error::ManifestNotRemoved(path.to_path_buf()));
     }
-    replace(output, path)?;
+    if let Some((temp, out)) = saved {
+        let persisted = if overwrite {
+            temp.persist(out)
+        } else {
+            temp.persist_noclobber(out)
+        };
+        persisted.map_err(|e| {
+            if !overwrite && e.error.kind() == io::ErrorKind::AlreadyExists {
+                Error::ManifestExists(out.to_path_buf())
+            } else {
+                Error::Io(e.error)
+            }
+        })?;
+    }
+    replace(output, &dest)?;
     Ok(true)
 }
 
@@ -463,22 +481,23 @@ pub fn restore(path: &Path, manifest: &Path) -> Result<()> {
     if is_signed(path)? {
         return Err(Error::AlreadySigned(path.to_path_buf()));
     }
+    let dest = target_path(path)?;
     let store = fs::read(manifest)?;
-    let output = temp_beside(path)?;
+    let output = temp_beside(path, &dest)?;
     if let Some(carrier) = carrier(path) {
-        fs::copy(path, output.path())?;
+        fs::copy(&dest, output.path())?;
         let mut file = File::options().read(true).write(true).open(output.path())?;
         carrier.embed(&mut file, &store)?;
         file.sync_all()?;
     } else {
-        let mut source = File::open(path)?;
+        let mut source = File::open(&dest)?;
         let mut target = File::options().read(true).write(true).open(output.path())?;
         c2pa::jumbf_io::save_jumbf_to_stream(format, &mut source, &mut target, &store)?;
         target.sync_all()?;
     }
 
     match verify(output.path())? {
-        Some(result) if result.intact => replace(output, path),
+        Some(result) if result.intact => replace(output, &dest),
         Some(result) => Err(Error::ManifestMismatch {
             path: path.to_path_buf(),
             problems: result.problems.join("; "),
@@ -507,7 +526,7 @@ fn read_store(path: &Path, format: &str) -> Result<Vec<u8>> {
 }
 
 /// c2pa picks its handler from the extension, so the copy keeps it.
-fn temp_beside(path: &Path) -> Result<tempfile::NamedTempFile> {
+fn temp_beside(path: &Path, dest: &Path) -> Result<tempfile::NamedTempFile> {
     let suffix = match file_name(path).and_then(archive::Kind::from_name) {
         Some((_, suffix)) => suffix.to_owned(),
         None => format!(
@@ -517,7 +536,7 @@ fn temp_beside(path: &Path) -> Result<tempfile::NamedTempFile> {
     };
     Ok(tempfile::Builder::new()
         .suffix(&suffix)
-        .tempfile_in(parent(path))?)
+        .tempfile_in(parent(dest))?)
 }
 
 fn is_signed(path: &Path) -> Result<bool> {
@@ -526,8 +545,7 @@ fn is_signed(path: &Path) -> Result<bool> {
     if let Some(carrier) = carrier(path) {
         return Ok(carrier.read(&mut file)?.is_some());
     }
-    let context = Context::new().into_shared();
-    match Reader::from_shared_context(&context).with_stream(format, &mut file) {
+    match c2pa::jumbf_io::load_jumbf_from_stream(format, &mut file) {
         Ok(_) => Ok(true),
         Err(c2pa::Error::JumbfNotFound) => Ok(false),
         Err(error) => Err(error.into()),
@@ -673,9 +691,22 @@ fn parent(path: &Path) -> &Path {
     }
 }
 
+fn target_path(path: &Path) -> io::Result<PathBuf> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        fs::canonicalize(path)
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
 fn replace(output: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    let permissions = fs::metadata(path)?.permissions();
-    fs::set_permissions(output.path(), permissions)?;
+    let meta = fs::metadata(path)?;
+    fs::set_permissions(output.path(), meta.permissions())?;
+    if let Ok(modified) = meta.modified()
+        && let Ok(file) = File::options().write(true).open(output.path())
+    {
+        let _ = file.set_modified(modified);
+    }
     output.persist(path).map_err(|e| Error::Io(e.error))?;
     Ok(())
 }
@@ -913,6 +944,42 @@ mod tests {
         let trust = Trust::load(list.path()).unwrap();
         let result = verify_with(&path, &trust).unwrap().unwrap();
         assert!(!result.intact && !result.trusted);
+    }
+
+    #[test]
+    fn sign_preserves_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        keys::generate(&keys, false).unwrap();
+        let path = dir.path().join("sample.tar");
+        fs::write(&path, vec![0; 2048]).unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        sign(&path, Arc::new(FileKey::load(&keys).unwrap())).unwrap();
+        let after = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_updates_symlink_target_without_replacing_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        keys::generate(&keys, false).unwrap();
+        let real = dir.path().join("real.tar");
+        let link = dir.path().join("link.tar");
+        fs::write(&real, vec![0; 2048]).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        sign(&link, Arc::new(FileKey::load(&keys).unwrap())).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(verify(&real).unwrap().unwrap().intact);
     }
 
     #[cfg(feature = "mkv")]
