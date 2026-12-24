@@ -44,6 +44,9 @@ pub fn remove_manifest(f: &mut File) -> Result<bool, RiffError> {
         return Err(RiffError::Unsupported("file does not start with RIFF"));
     }
     let riff_size = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+    if riff_size < 4 {
+        return Err(RiffError::Malformed("RIFF size is too small"));
+    }
     let end = 8 + riff_size;
     if end > file_len {
         return Err(RiffError::Malformed(
@@ -178,6 +181,11 @@ mod tests {
     #[test]
     fn bad_files_are_rejected() {
         let (path, mut file) = temp(b"not riff at all", "bad");
+        assert!(remove_manifest(&mut file).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+
+        let (path, mut file) = temp(b"RIFF\x02\x00\x00\x00WAVE", "tiny");
         assert!(remove_manifest(&mut file).is_err());
         drop(file);
         std::fs::remove_file(path).unwrap();
