@@ -17,6 +17,10 @@ refuse() {
 
 # MD5 of the decoded audio and video.
 decoded() { ffmpeg -v error -i "$1" -map 0 -f md5 - 2>/dev/null; }
+hash_file() {
+  if command -v sha256sum >/dev/null; then sha256sum < "$1"
+  else shasum -a 256 < "$1"; fi
+}
 
 # Flips one byte of original media, located inside the signed copy.
 tamper() {
@@ -239,7 +243,7 @@ else echo "FAIL  both files share a signer"; fail=1; fi
 check  "keygen refuses to replace a key" test -n "$("$BIN" keygen 2>&1 | grep 'already exists')"
 for f in $media_files; do
   echo "--- $f"
-  original=$(sha256sum < "$f")
+  original=$(hash_file "$f")
   cp "$f" "orig-$f"
   media=$(decoded "$f")
   if ! check "sign $f" "$BIN" sign "$f"; then echo "skip  remaining $f checks"; continue; fi
@@ -257,7 +261,7 @@ for f in $media_files; do
     if "$BIN" verify "edited-$f" 2>/dev/null | grep -q FAILED; then echo "ok    valid XML edit fails $f"
     else echo "FAIL  valid XML edit fails $f"; fail=1; fi
   fi
-  signed=$(sha256sum < "$f")
+  signed=$(hash_file "$f")
   cp "$f" "signed-$f"
   check  "unsign $f" "$BIN" unsign "$f"
   check  "manifest saved $f" test -s "$f.c2pa"
@@ -269,14 +273,14 @@ for f in $media_files; do
   refuse "ranges report unsigned $f" "$BIN" ranges "$f"
   refuse "unsigned after unsign $f" "$BIN" verify "$f"
   check  "unsign keeps media $f" test "$(decoded "$f")" = "$media"
-  if [ "$(sha256sum < "$f")" = "$original" ]; then echo "ok    byte-identical $f"
+  if [ "$(hash_file "$f")" = "$original" ]; then echo "ok    byte-identical $f"
   else echo "note  not byte-identical $f"; fi
-  unsigned=$(sha256sum < "$f")
+  unsigned=$(hash_file "$f")
   cp "$f" "wrong-$f"
-  printf '\xff' | dd of="wrong-$f" bs=1 seek=$(($(stat -c%s "wrong-$f") * 3 / 4)) conv=notrunc status=none
-  wrong=$(sha256sum < "wrong-$f")
+  printf '\xff' | dd of="wrong-$f" bs=1 seek=$(($(wc -c < "wrong-$f") * 3 / 4)) conv=notrunc status=none
+  wrong=$(hash_file "wrong-$f")
   refuse "restore refused on changed file $f" "$BIN" restore "wrong-$f" "$f.c2pa"
-  check  "refused restore left file alone $f" test "$(sha256sum < "wrong-$f")" = "$wrong"
+  check  "refused restore left file alone $f" test "$(hash_file "wrong-$f")" = "$wrong"
   if restore_limited "$f"; then
     cp "$f" "try-$f"
     if ! "$BIN" restore "try-$f" "$f.c2pa" >/dev/null 2>&1; then
@@ -287,7 +291,7 @@ for f in $media_files; do
   if check "restore $f" "$BIN" restore "$f"; then
     check "verify after restore $f" "$BIN" verify "$f"
     check "restore keeps media $f" test "$(decoded "$f")" = "$media"
-    if [ "$(sha256sum < "$f")" = "$signed" ]; then echo "ok    restored byte-identical $f"
+    if [ "$(hash_file "$f")" = "$signed" ]; then echo "ok    restored byte-identical $f"
     else echo "note  restored file differs from signed $f"; fi
     refuse "saved manifest protected $f" "$BIN" unsign "$f"
     check  "refused unsign left file signed $f" "$BIN" verify "$f"
@@ -301,7 +305,7 @@ done
 
 for f in $archives; do
   echo "--- $f"
-  original=$(sha256sum < "$f")
+  original=$(hash_file "$f")
   cp "$f" "orig-$f"
   if ! check "sign $f" "$BIN" sign "$f"; then echo "skip  remaining $f checks"; continue; fi
   check  "verify $f" "$BIN" verify "$f"
@@ -311,14 +315,14 @@ for f in $archives; do
   cp "$f" "tamper-$f"
   if tamper "orig-$f" "tamper-$f"; then refuse "tampered file fails $f" "$BIN" verify "tamper-$f"
   else echo "FAIL  could not find archive bytes in $f"; fail=1; fi
-  signed=$(sha256sum < "$f")
+  signed=$(hash_file "$f")
   cp "$f" "signed-$f"
   check  "unsign $f" "$BIN" unsign "$f"
   check  "ranges hold manifest $f" ranges_hold_manifest "signed-$f" "$f.c2pa"
-  check  "byte-identical $f" test "$(sha256sum < "$f")" = "$original"
+  check  "byte-identical $f" test "$(hash_file "$f")" = "$original"
   check  "restore $f" "$BIN" restore "$f"
   check  "verify after restore $f" "$BIN" verify "$f"
-  check  "restored byte-identical $f" test "$(sha256sum < "$f")" = "$signed"
+  check  "restored byte-identical $f" test "$(hash_file "$f")" = "$signed"
 done
 
 echo "--- read-only formats"
