@@ -352,12 +352,32 @@ check  "trust an authority" "$BIN" --key-dir list trust other/device-ca.pem
 check  "authority covers its signer" "$BIN" --key-dir list verify --require-trust o.png
 refuse "authority ignores other signers" "$BIN" --key-dir list verify --require-trust t.png
 refuse "trust refuses a bad value" "$BIN" trust not-a-fingerprint
+check  "id reports device fingerprint" test "$("$BIN" id | sed -n 's/^fingerprint //p')" = "$fingerprint"
+check  "id exports device CA" test -n "$("$BIN" --key-dir other id --export-ca | grep 'BEGIN CERTIFICATE')"
+check  "trust lists trusted devices" test -n "$("$BIN" trust | grep "device $fingerprint")"
+check  "trust lists trusted authorities" test -n "$("$BIN" --key-dir list trust | grep '^authority sha256:')"
+check  "untrust removes device" "$BIN" untrust "$fingerprint"
+refuse "untrusted device fails --require-trust" "$BIN" verify --require-trust t.png
+refuse "untrust missing device fails" "$BIN" untrust "$fingerprint"
+check  "re-trust device for remaining checks" "$BIN" trust "$fingerprint"
 cp o.png broken.png
 if tamper orig-a.png broken.png; then
   refuse "trusted signer cannot hide tampering" "$BIN" --key-dir list verify --require-trust broken.png
   if "$BIN" --key-dir list verify broken.png | grep -q 'identity: not checked'; then echo "ok    tampered file shows no identity"
   else echo "FAIL  tampered file shows no identity"; fail=1; fi
 fi
+
+echo "--- batch & options"
+cp orig-a.png batch1.png
+cp orig-a.jpg batch2.jpg
+check  "batch sign --no-title" "$BIN" sign --no-title batch1.png batch2.jpg
+check  "batch verify" "$BIN" verify batch1.png batch2.jpg
+if "$BIN" verify --json batch1.png batch2.jpg | python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(len(data) != 2 or not all(x["intact"] for x in data))'; then echo "ok    batch verify --json"
+else echo "FAIL  batch verify --json"; fail=1; fi
+if "$BIN" verify --json batch1.png | grep -q 'batch1.png'; then echo "FAIL  --no-title omitted filename"; fail=1
+else echo "ok    --no-title omitted filename"; fi
+check  "batch unsign --discard" "$BIN" unsign --discard batch1.png batch2.jpg
+refuse "batch verify unsigned fails" "$BIN" verify batch1.png batch2.jpg
 
 echo "--- attacks"
 for f in $media_files $archives; do
