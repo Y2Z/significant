@@ -26,9 +26,11 @@ pub use trust::{Added, Trust};
 const MKV_MIME: &str = "video/x-matroska";
 const RAW_STORE_MIME: &str = "application/c2pa";
 
-// The CLI cannot know how a file was made, so it does not claim a capture.
-// A camera app should use the IPTC digitalCapture value instead.
-const DIGITAL_SOURCE_TYPE: &str = "http://c2pa.org/digitalsourcetype/unknown";
+/// Default C2PA digital source type used when capture provenance is unknown.
+pub const DIGITAL_SOURCE_UNKNOWN: &str = "http://c2pa.org/digitalsourcetype/unknown";
+/// IPTC digital source type for direct camera capture.
+pub const DIGITAL_SOURCE_CAPTURE: &str =
+    "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture";
 
 // Self-issued device certificates are not on a trust list, so a strict check
 // straight after signing could reject them. `verify` still validates files.
@@ -190,20 +192,99 @@ pub struct Verification {
     /// Name in the certificate. Anyone can write any name in a certificate,
     /// so this means nothing unless `trusted` is true.
     pub claimed_name: Option<String>,
+    /// RFC 3161 signing timestamp recorded in the manifest, if present.
+    pub timestamp: Option<String>,
     pub problems: Vec<String>,
     pub report: String,
 }
 
-/// Signs `path` in place. The file changes only if signing succeeds.
+/// Options controlling the manifest produced by [`sign_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignOptions {
+    /// Manifest title. When `None` (and `omit_title` is `false`), defaults to
+    /// the file name.
+    pub title: Option<String>,
+    /// Omit the `title` field so local filenames are not embedded.
+    pub omit_title: bool,
+    /// C2PA / IPTC digital source type URI. Defaults to [`DIGITAL_SOURCE_UNKNOWN`].
+    pub digital_source_type: Option<String>,
+    /// Claim generator name. Defaults to `"significant"`.
+    pub claim_generator_name: Option<String>,
+    /// Claim generator version. Defaults to the crate version.
+    pub claim_generator_version: Option<String>,
+    /// Additional C2PA assertions as `(label, data)` pairs.
+    pub extra_assertions: Vec<(String, Value)>,
+    /// Optional RFC 3161 Time Stamp Authority URL.
+    pub tsa_url: Option<String>,
+    /// Optional COSE signature reservation size in bytes (useful for large
+    /// hardware-attested certificate chains or TSA responses).
+    pub reserve_size: Option<usize>,
+}
+
+impl SignOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self.omit_title = false;
+        self
+    }
+
+    pub fn without_title(mut self) -> Self {
+        self.title = None;
+        self.omit_title = true;
+        self
+    }
+
+    pub fn with_digital_source_type(mut self, uri: impl Into<String>) -> Self {
+        self.digital_source_type = Some(uri.into());
+        self
+    }
+
+    pub fn with_claim_generator(
+        mut self,
+        name: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Self {
+        self.claim_generator_name = Some(name.into());
+        self.claim_generator_version = Some(version.into());
+        self
+    }
+
+    pub fn with_assertion(mut self, label: impl Into<String>, data: Value) -> Self {
+        self.extra_assertions.push((label.into(), data));
+        self
+    }
+
+    pub fn with_tsa_url(mut self, url: impl Into<String>) -> Self {
+        self.tsa_url = Some(url.into());
+        self
+    }
+
+    pub fn with_reserve_size(mut self, bytes: usize) -> Self {
+        self.reserve_size = Some(bytes);
+        self
+    }
+}
+
+/// Signs `path` in place using default options. The file changes only if signing succeeds.
 pub fn sign(path: &Path, key: Arc<dyn DeviceKey>) -> Result<()> {
+    sign_with(path, key, &SignOptions::default())
+}
+
+/// Signs `path` in place with custom manifest and signer options.
+/// The file changes only if signing succeeds.
+pub fn sign_with(path: &Path, key: Arc<dyn DeviceKey>, options: &SignOptions) -> Result<()> {
     let format = writable_type(path)?;
     if is_signed(path)? {
         return Err(Error::AlreadySigned(path.to_path_buf()));
     }
     let dest = target_path(path)?;
-    let context = signing_context(key)?;
-    let mut builder =
-        Builder::from_shared_context(&context).with_definition(definition(path, format))?;
+    let context = signing_context(key, options)?;
+    let mut builder = Builder::from_shared_context(&context)
+        .with_definition(definition(path, format, options))?;
     let output = tempfile::NamedTempFile::new_in(parent(&dest))?;
 
     if let Some(carrier) = carrier(path) {
@@ -314,6 +395,7 @@ pub fn verify_with(path: &Path, trust: &Trust) -> Result<Option<Verification>> {
         trusted: trusted && intact,
         fingerprint,
         claimed_name: claimed_name(&parsed),
+        timestamp: signature_time(&parsed),
         problems,
         report,
     }))
@@ -591,14 +673,20 @@ fn verifying_context(trust: &Trust) -> Result<Arc<Context>> {
     Ok(Context::new().with_settings(settings)?.into_shared())
 }
 
-fn signing_context(key: Arc<dyn DeviceKey>) -> Result<Arc<Context>> {
+fn signing_context(key: Arc<dyn DeviceKey>, options: &SignOptions) -> Result<Arc<Context>> {
     let chain = key.certificate_chain_pem().to_vec();
     let callback = move |_context: *const (), data: &[u8]| {
         key.sign_es256(data)
             .map(|signature| signature.to_vec())
             .map_err(|e| c2pa::Error::OtherError(e.to_string().into()))
     };
-    let signer = CallbackSigner::new(callback, SigningAlg::Es256, chain);
+    let mut signer = CallbackSigner::new(callback, SigningAlg::Es256, chain);
+    if let Some(url) = &options.tsa_url {
+        signer = signer.set_tsa_url(url.as_str());
+    }
+    if let Some(size) = options.reserve_size {
+        signer.reserve_size = size;
+    }
     let settings = Settings::new().with_toml(SIGNING_SETTINGS)?;
     Ok(Context::new()
         .with_settings(settings)?
@@ -606,28 +694,62 @@ fn signing_context(key: Arc<dyn DeviceKey>) -> Result<Arc<Context>> {
         .into_shared())
 }
 
-fn definition(path: &Path, format: &str) -> String {
-    json!({
-        "title": path.file_name().map(|n| n.to_string_lossy()),
-        "format": format,
-        "claim_generator_info": [{
-            "name": "significant",
-            "version": env!("CARGO_PKG_VERSION"),
-        }],
-        "assertions": [{
-            "label": "c2pa.actions",
-            "data": { "actions": [{
-                "action": "c2pa.created",
-                "digitalSourceType": DIGITAL_SOURCE_TYPE,
-            }] },
-        }],
-    })
-    .to_string()
+fn definition(path: &Path, format: &str, options: &SignOptions) -> String {
+    let mut assertions = vec![json!({
+        "label": "c2pa.actions",
+        "data": { "actions": [{
+            "action": "c2pa.created",
+            "digitalSourceType": options
+                .digital_source_type
+                .as_deref()
+                .unwrap_or(DIGITAL_SOURCE_UNKNOWN),
+        }] },
+    })];
+    for (label, data) in &options.extra_assertions {
+        assertions.push(json!({
+            "label": label,
+            "data": data,
+        }));
+    }
+
+    let mut manifest = serde_json::Map::new();
+    if !options.omit_title {
+        let title = options
+            .title
+            .clone()
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if let Some(title) = title {
+            manifest.insert("title".to_owned(), Value::String(title));
+        }
+    }
+    manifest.insert("format".to_owned(), Value::String(format.to_owned()));
+    manifest.insert(
+        "claim_generator_info".to_owned(),
+        json!([{
+            "name": options
+                .claim_generator_name
+                .as_deref()
+                .unwrap_or("significant"),
+            "version": options
+                .claim_generator_version
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+        }]),
+    );
+    manifest.insert("assertions".to_owned(), Value::Array(assertions));
+    Value::Object(manifest).to_string()
 }
 
 fn claimed_name(report: &Value) -> Option<String> {
     let label = report["active_manifest"].as_str()?;
     report["manifests"][label]["signature_info"]["common_name"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn signature_time(report: &Value) -> Option<String> {
+    let label = report["active_manifest"].as_str()?;
+    report["manifests"][label]["signature_info"]["time"]
         .as_str()
         .map(str::to_owned)
 }
@@ -768,9 +890,10 @@ mod tests {
         let original = sample_mkv();
         fs::write(&path, &original).unwrap();
 
-        let context = signing_context(key).unwrap();
+        let options = SignOptions::default();
+        let context = signing_context(key, &options).unwrap();
         let mut builder = Builder::from_shared_context(&context)
-            .with_definition(definition(&path, MKV_MIME))
+            .with_definition(definition(&path, MKV_MIME, &options))
             .unwrap();
         let mut file = File::options().read(true).write(true).open(&path).unwrap();
         sign_custom(&mut builder, Carrier::Mkv, MKV_MIME, &mut file, exclusions).unwrap();
@@ -1011,6 +1134,35 @@ mod tests {
                 .is_symlink()
         );
         assert!(verify(&real).unwrap().unwrap().intact);
+    }
+
+    #[test]
+    fn sign_with_custom_options_embeds_metadata_and_omits_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        keys::generate_with_name(&keys, Some("Field Recorder"), false).unwrap();
+        let path = dir.path().join("secret-draft.tar");
+        fs::write(&path, vec![0; 2048]).unwrap();
+
+        let options = SignOptions::new()
+            .without_title()
+            .with_digital_source_type(DIGITAL_SOURCE_CAPTURE)
+            .with_claim_generator("camera-app", "2.1.0")
+            .with_assertion("com.example.capture", json!({ "lens": "35mm" }))
+            .with_reserve_size(20_480);
+        sign_with(&path, Arc::new(FileKey::load(&keys).unwrap()), &options).unwrap();
+
+        let result = verify(&path).unwrap().unwrap();
+        assert!(result.intact, "{:?}", result.problems);
+        assert_eq!(result.claimed_name.as_deref(), Some("Field Recorder"));
+        let report: Value = serde_json::from_str(&result.report).unwrap();
+        let label = report["active_manifest"].as_str().unwrap();
+        let manifest = &report["manifests"][label];
+        assert!(!result.report.contains("secret-draft.tar"));
+        assert!(manifest.get("title").is_none_or(Value::is_null));
+        assert_eq!(manifest["claim_generator_info"][0]["name"], "camera-app");
+        assert!(result.report.contains(DIGITAL_SOURCE_CAPTURE));
+        assert!(result.report.contains("com.example.capture"));
     }
 
     #[cfg(feature = "mkv")]
