@@ -10,6 +10,7 @@ use crate::Error;
 
 const DEVICES_FILE: &str = "trusted-devices.txt";
 const AUTHORITIES_FILE: &str = "trusted-authorities.pem";
+const LOCK: &str = ".trust.lock";
 const FINGERPRINT_LEN: usize = 64;
 
 /// The signers `verify` should treat as known. Empty by default.
@@ -41,6 +42,12 @@ impl Trust {
     /// Saves a device fingerprint, or the authorities in a PEM file.
     pub fn add(dir: &Path, value: &str) -> Result<Added, Error> {
         fs::create_dir_all(dir)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK))?;
+        lock.lock()?;
         if let Some(fingerprint) = parse_fingerprint(value) {
             if !Self::load(dir)?.devices.contains(&fingerprint) {
                 append(&dir.join(DEVICES_FILE), &format!("{fingerprint}\n"))?;
@@ -48,14 +55,43 @@ impl Trust {
             return Ok(Added::Device);
         }
 
-        let text = fs::read_to_string(value)
-            .map_err(|_| Error::Trust(format!("{value} is not a fingerprint or a PEM file")))?;
-        let certificates = certificates(text.as_bytes())?;
-        if certificates.is_empty() {
+        let text = match fs::read_to_string(value) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Trust(format!(
+                    "{value} is not a fingerprint or a PEM file"
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let incoming = certificates(text.as_bytes())?;
+        if incoming.is_empty() {
             return Err(Error::Trust(format!("{value} has no certificates")));
         }
-        append(&dir.join(AUTHORITIES_FILE), &ensure_newline(text))?;
-        Ok(Added::Authorities(certificates.len()))
+
+        let authorities_path = dir.join(AUTHORITIES_FILE);
+        let existing_text = read_optional(&authorities_path)?;
+        let mut seen: BTreeSet<Vec<u8>> = if existing_text.trim().is_empty() {
+            BTreeSet::new()
+        } else {
+            certificates(existing_text.as_bytes())?
+                .into_iter()
+                .collect()
+        };
+
+        let mut bundle = String::new();
+        let mut unique_input = BTreeSet::new();
+        for der in incoming {
+            unique_input.insert(der.clone());
+            if seen.insert(der.clone()) {
+                let encoded = pem::encode(&pem::Pem::new("CERTIFICATE", der)).replace("\r\n", "\n");
+                bundle.push_str(&ensure_newline(encoded));
+            }
+        }
+        if !bundle.is_empty() {
+            append(&authorities_path, &bundle)?;
+        }
+        Ok(Added::Authorities(unique_input.len()))
     }
 
     pub fn has_device(&self, fingerprint: &str) -> bool {
@@ -169,5 +205,27 @@ mod tests {
         let empty = dir.path().join("empty.pem");
         fs::write(&empty, "no certificates here").unwrap();
         assert!(Trust::add(dir.path(), empty.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn authorities_are_sanitized_and_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = pem::encode(&pem::Pem::new("CERTIFICATE", vec![1, 2, 3, 4]));
+        let key = pem::encode(&pem::Pem::new("PRIVATE KEY", vec![9, 9, 9]));
+        let input = dir.path().join("ca.pem");
+        fs::write(
+            &input,
+            format!("# comment with ''' toml quotes\n{cert}\n{key}\n{cert}"),
+        )
+        .unwrap();
+
+        let path = input.to_str().unwrap();
+        assert_eq!(Trust::add(dir.path(), path).unwrap(), Added::Authorities(1));
+        assert_eq!(Trust::add(dir.path(), path).unwrap(), Added::Authorities(1));
+
+        let saved = fs::read_to_string(dir.path().join(AUTHORITIES_FILE)).unwrap();
+        assert!(!saved.contains("'''"));
+        assert!(!saved.contains("PRIVATE KEY"));
+        assert_eq!(certificates(saved.as_bytes()).unwrap().len(), 1);
     }
 }
