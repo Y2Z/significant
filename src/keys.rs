@@ -23,10 +23,19 @@ const VALIDITY_DAYS: i64 = 3650;
 /// A P-256 key that can sign but need not reveal its private half.
 ///
 /// A phone implementation would call Android Keystore or the iOS Secure
-/// Enclave here. `sign` must return the 64-byte `r || s` form, not DER.
+/// Enclave here. `sign_es256` must return the 64-byte `r || s` form, not DER;
+/// use [`der_to_es256_raw`] if the hardware API returns ASN.1 DER.
 pub trait DeviceKey: Send + Sync {
     fn certificate_chain_pem(&self) -> &[u8];
     fn sign_es256(&self, message: &[u8]) -> Result<[u8; 64], Error>;
+}
+
+/// Converts an ASN.1 DER-encoded ECDSA P-256 signature (as returned by
+/// Android Keystore and the iOS Secure Enclave) into the 64-byte `r || s`
+/// form expected by [`DeviceKey::sign_es256`].
+pub fn der_to_es256_raw(der: &[u8]) -> Result<[u8; 64], Error> {
+    let signature = Signature::from_der(der).map_err(key_error)?;
+    Ok(signature.to_bytes().into())
 }
 
 /// Development key stored in a file. It does not meet the hardware goal.
@@ -56,8 +65,13 @@ impl FileKey {
         if dir.join(LEAF_KEY).exists() {
             return Ok((Self::load(dir)?, None));
         }
-        let fingerprint = generate_locked(dir, false)?;
+        let fingerprint = generate_locked(dir, None, false)?;
         Ok((Self::load(dir)?, Some(fingerprint)))
+    }
+
+    /// SHA-256 fingerprint of this key's leaf certificate.
+    pub fn fingerprint(&self) -> Result<String, Error> {
+        crate::trust::fingerprint(&self.chain)
     }
 }
 
@@ -80,10 +94,33 @@ pub fn default_key_dir() -> Result<PathBuf, Error> {
         .ok_or_else(|| Error::Key("cannot find a home directory; set SIGNIFICANT_HOME".into()))
 }
 
+/// Returns the SHA-256 fingerprint of the signing key in `dir`, without
+/// reading the private key or creating one.
+pub fn fingerprint(dir: &Path) -> Result<String, Error> {
+    let chain = fs::read(dir.join(CHAIN)).map_err(|source| Error::KeyMissing {
+        dir: dir.to_path_buf(),
+        source,
+    })?;
+    crate::trust::fingerprint(&chain)
+}
+
+/// Returns the device CA certificate PEM in `dir`, for sharing with verifiers.
+pub fn authority_pem(dir: &Path) -> Result<String, Error> {
+    fs::read_to_string(dir.join(AUTHORITY)).map_err(|source| Error::KeyMissing {
+        dir: dir.to_path_buf(),
+        source,
+    })
+}
+
 /// Creates a device CA and a leaf certificate. Returns the device fingerprint.
 pub fn generate(dir: &Path, force: bool) -> Result<String, Error> {
+    generate_with_name(dir, None, force)
+}
+
+/// Like [`generate`], with an optional Common Name for the leaf certificate.
+pub fn generate_with_name(dir: &Path, name: Option<&str>, force: bool) -> Result<String, Error> {
     let _lock = lock_dir(dir)?;
-    generate_locked(dir, force)
+    generate_locked(dir, name, force)
 }
 
 fn lock_dir(dir: &Path) -> Result<fs::File, Error> {
@@ -97,10 +134,20 @@ fn lock_dir(dir: &Path) -> Result<fs::File, Error> {
     Ok(lock)
 }
 
-fn generate_locked(dir: &Path, force: bool) -> Result<String, Error> {
+fn generate_locked(dir: &Path, name: Option<&str>, force: bool) -> Result<String, Error> {
     if dir.join(LEAF_KEY).exists() && !force {
         return Err(Error::KeyExists(dir.to_path_buf()));
     }
+    let leaf_name = match name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::Key("certificate name cannot be empty".to_owned()));
+            }
+            trimmed
+        }
+        None => "significant device",
+    };
 
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(key_error)?;
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(key_error)?;
@@ -110,7 +157,7 @@ fn generate_locked(dir: &Path, force: bool) -> Result<String, Error> {
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca.self_signed(&ca_key).map_err(key_error)?;
 
-    let mut leaf = params("significant device")?;
+    let mut leaf = params(leaf_name)?;
     leaf.is_ca = IsCa::ExplicitNoCa;
     leaf.use_authority_key_identifier_extension = true;
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -211,5 +258,33 @@ mod tests {
         generate(&keys, true).unwrap();
         let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn der_signature_converts_to_raw_es256() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, _) = FileKey::load_or_create(dir.path()).unwrap();
+        let sig: Signature = key.key.sign(b"test payload");
+        let der = sig.to_der();
+        let raw = der_to_es256_raw(der.as_ref()).unwrap();
+        assert_eq!(raw, <[u8; 64]>::from(sig.to_bytes()));
+        assert!(der_to_es256_raw(b"not der").is_err());
+    }
+
+    #[test]
+    fn key_inspection_and_custom_name_work() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(fingerprint(dir.path()), Err(Error::KeyMissing { .. })));
+        assert!(matches!(
+            authority_pem(dir.path()),
+            Err(Error::KeyMissing { .. })
+        ));
+        assert!(generate_with_name(dir.path(), Some("   "), false).is_err());
+
+        let id = generate_with_name(dir.path(), Some("Studio Camera"), false).unwrap();
+        assert_eq!(fingerprint(dir.path()).unwrap(), id);
+        let loaded = FileKey::load(dir.path()).unwrap();
+        assert_eq!(loaded.fingerprint().unwrap(), id);
+        assert!(authority_pem(dir.path()).unwrap().contains("BEGIN CERTIFICATE"));
     }
 }
