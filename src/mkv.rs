@@ -673,7 +673,10 @@ mod tests {
         let mut segment = element(ID_INFO, b"info");
         segment.extend(element(ID_CLUSTER, b"frames"));
         let mut att_body = element(ID_CRC32, &[0x12, 0x34, 0x56, 0x78]);
-        att_body.extend(element(ID_ATTACHED_FILE, &element(ID_FILE_NAME, b"cover.jpg")));
+        att_body.extend(element(
+            ID_ATTACHED_FILE,
+            &element(ID_FILE_NAME, b"cover.jpg"),
+        ));
         segment.extend(element(ID_ATTACHMENTS, &att_body));
         let mut file = element(ID_EBML, b"hdr");
         file.extend(element(ID_SEGMENT, &segment));

@@ -1036,7 +1036,22 @@ mod tests {
 
     #[test]
     fn frame_len_matches_frame_output() {
-        let sizes = [0, 1, 2, 3, 4, 100, 111, 112, 113, 511, 512, 513, 16384, MAX_PAYLOAD];
+        let sizes = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            100,
+            111,
+            112,
+            113,
+            511,
+            512,
+            513,
+            16384,
+            MAX_PAYLOAD,
+        ];
         for kind in FRAMED {
             for size in sizes {
                 assert_eq!(
@@ -1056,7 +1071,11 @@ mod tests {
     fn tar_entry_without_preceding_eof_is_not_mistaken_for_signature() {
         let mut archive = vec![0x42; 1024];
         archive.extend_from_slice(&tar_frame(b"ordinary file bytes"));
-        assert!(read_payload(Kind::Tar, &mut Cursor::new(archive)).unwrap().is_none());
+        assert!(
+            read_payload(Kind::Tar, &mut Cursor::new(archive))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
