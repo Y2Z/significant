@@ -20,6 +20,7 @@ use std::ops::Range;
 pub const ZIP_MANIFEST_PATH: &str = "META-INF/content_credential.c2pa";
 const FRAME_NAME: &str = "significant.c2pa";
 const MAX_PAYLOAD: usize = 0xFFFF;
+const MAX_PAYLOAD_READ: u64 = 64 * 1024 * 1024;
 const MAX_CENTRAL_DIRECTORY: u64 = 256 * 1024 * 1024;
 const BLOCK: usize = 512;
 
@@ -179,9 +180,24 @@ pub fn read_payload<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<Option<(Vec
     let Some(at) = find(kind, r)? else {
         return Ok(None);
     };
+    let len = at.payload.end - at.payload.start;
+    if len > MAX_PAYLOAD_READ {
+        return Err(ArchiveError::Unsupported("manifest entry is too large"));
+    }
     r.seek(SeekFrom::Start(at.payload.start))?;
-    let mut payload = vec![0; (at.payload.end - at.payload.start) as usize];
+    let mut payload = vec![0; len as usize];
     r.read_exact(&mut payload)?;
+    if kind == Kind::Zip {
+        let expected = crc32(&payload).to_le_bytes();
+        for field in [&at.exclusions[0], &at.exclusions[2]] {
+            let mut stored = [0u8; 4];
+            r.seek(SeekFrom::Start(field.start))?;
+            r.read_exact(&mut stored)?;
+            if stored != expected {
+                return Err(ArchiveError::Malformed("manifest CRC mismatch"));
+            }
+        }
+    }
     Ok(Some((payload, at)))
 }
 
@@ -507,8 +523,11 @@ struct Central {
     offset: usize,
     len: usize,
     name: Vec<u8>,
+    flags: u16,
     method: u16,
+    crc: u32,
     crc_field: usize,
+    compressed_size: u32,
     size: u32,
     local: u64,
 }
@@ -534,8 +553,11 @@ fn zip_entries(directory: &[u8], expected: u16) -> Result<Vec<Central>> {
             offset: at,
             len,
             name: name.to_vec(),
+            flags: u16_at(header, 8),
             method: u16_at(header, 10),
+            crc: u32_at(header, 16),
             crc_field: at + 16,
+            compressed_size: u32_at(header, 20),
             size: u32_at(header, 24),
             local: u64::from(u32_at(header, 42)),
         });
@@ -562,16 +584,49 @@ fn zip_find<R: Read + Seek>(r: &mut R) -> Result<Option<Embedded>> {
     if entry.method != 0 {
         return Err(ArchiveError::Unsupported("manifest entry is compressed"));
     }
+    if entry.flags & 0x0008 != 0 {
+        return Err(ArchiveError::Unsupported(
+            "manifest entry uses a data descriptor",
+        ));
+    }
+    if entry.compressed_size != entry.size {
+        return Err(ArchiveError::Malformed("manifest entry sizes disagree"));
+    }
+    if u64::from(entry.size) > MAX_PAYLOAD_READ {
+        return Err(ArchiveError::Unsupported("manifest entry is too large"));
+    }
 
     let local = read_range(r, &(entry.local..entry.local + LOCAL_LEN as u64))
         .map_err(|_| ArchiveError::Malformed("bad local header"))?;
     if !local.starts_with(LOCAL_SIGNATURE) {
         return Err(ArchiveError::Malformed("bad local header"));
     }
-    let start = entry.local
-        + LOCAL_LEN as u64
-        + u64::from(u16_at(&local, 26))
-        + u64::from(u16_at(&local, 28));
+    if u16_at(&local, 6) & 0x0008 != 0 {
+        return Err(ArchiveError::Unsupported(
+            "manifest entry uses a data descriptor",
+        ));
+    }
+    if u16_at(&local, 8) != 0 {
+        return Err(ArchiveError::Unsupported("manifest entry is compressed"));
+    }
+    if u32_at(&local, 14) != entry.crc {
+        return Err(ArchiveError::Malformed("manifest CRC mismatch"));
+    }
+    if u32_at(&local, 18) != entry.size || u32_at(&local, 22) != entry.size {
+        return Err(ArchiveError::Malformed("manifest entry sizes disagree"));
+    }
+    let local_name_len = u16_at(&local, 26);
+    if usize::from(local_name_len) != name.len() {
+        return Err(ArchiveError::Malformed("local header name does not match"));
+    }
+    let name_start = entry.local + LOCAL_LEN as u64;
+    let local_name = read_range(r, &(name_start..name_start + u64::from(local_name_len)))
+        .map_err(|_| ArchiveError::Malformed("bad local header"))?;
+    if local_name != name {
+        return Err(ArchiveError::Malformed("local header name does not match"));
+    }
+
+    let start = name_start + u64::from(local_name_len) + u64::from(u16_at(&local, 28));
     let payload = start..start + u64::from(entry.size);
     if payload.end > eocd.directory.start {
         return Err(ArchiveError::Malformed(
@@ -605,7 +660,10 @@ fn zip_embed<F: Read + Write + Seek>(f: &mut F, placeholder: &[u8]) -> Result<Em
     let crc = crc32(placeholder);
     let size = placeholder.len() as u32;
     let local_offset = eocd.directory.start;
-    let local_u32 = u32::try_from(local_offset).map_err(|_| ArchiveError::Unsupported("ZIP64"))?;
+    if local_offset >= u64::from(u32::MAX) {
+        return Err(ArchiveError::Unsupported("ZIP64"));
+    }
+    let local_u32 = local_offset as u32;
 
     let mut fields = Vec::new();
     fields.extend_from_slice(&10u16.to_le_bytes());
@@ -629,12 +687,19 @@ fn zip_embed<F: Read + Write + Seek>(f: &mut F, placeholder: &[u8]) -> Result<Em
     central.extend_from_slice(&local_u32.to_le_bytes());
     central.extend_from_slice(name);
 
+    let directory_start = local_offset + (local.len() + placeholder.len()) as u64;
+    if directory_start >= u64::from(u32::MAX) {
+        return Err(ArchiveError::Unsupported("ZIP64"));
+    }
+    let directory_u32 = directory_start as u32;
+    let directory_len = directory.len() + central.len();
+    if (directory_len as u64) >= u64::from(u32::MAX) {
+        return Err(ArchiveError::Unsupported("ZIP64"));
+    }
+
     f.seek(SeekFrom::Start(local_offset))?;
     f.write_all(&local)?;
     f.write_all(placeholder)?;
-    let directory_start = local_offset + (local.len() + placeholder.len()) as u64;
-    let directory_u32 =
-        u32::try_from(directory_start).map_err(|_| ArchiveError::Unsupported("ZIP64"))?;
     f.write_all(&directory)?;
     f.write_all(&central)?;
 
@@ -642,8 +707,7 @@ fn zip_embed<F: Read + Write + Seek>(f: &mut F, placeholder: &[u8]) -> Result<Em
     let entries = (eocd.entries + 1).to_le_bytes();
     updated[8..10].copy_from_slice(&entries);
     updated[10..12].copy_from_slice(&entries);
-    let directory_len = (directory.len() + central.len()) as u32;
-    updated[12..16].copy_from_slice(&directory_len.to_le_bytes());
+    updated[12..16].copy_from_slice(&(directory_len as u32).to_le_bytes());
     updated[16..20].copy_from_slice(&directory_u32.to_le_bytes());
     f.write_all(&updated)?;
     f.flush()?;
@@ -674,8 +738,16 @@ fn zip_remove(f: &mut File) -> Result<()> {
     if entry.offset + entry.len != directory.len() {
         return Err(ArchiveError::Malformed("central directory is truncated"));
     }
-    let name_len = ZIP_MANIFEST_PATH.len() as u64;
-    let data_end = entry.local + LOCAL_LEN as u64 + name_len + u64::from(entry.size);
+    let local = read_range(f, &(entry.local..entry.local + LOCAL_LEN as u64))
+        .map_err(|_| ArchiveError::Malformed("bad local header"))?;
+    if !local.starts_with(LOCAL_SIGNATURE) {
+        return Err(ArchiveError::Malformed("bad local header"));
+    }
+    let data_end = entry.local
+        + LOCAL_LEN as u64
+        + u64::from(u16_at(&local, 26))
+        + u64::from(u16_at(&local, 28))
+        + u64::from(entry.size);
     if data_end != eocd.directory.start {
         return Err(ArchiveError::Unsupported(
             "manifest is not the last stored entry",
@@ -847,5 +919,56 @@ mod tests {
             bad[at] ^= 0xFF;
             let _ = read_payload(Kind::Zip, &mut Cursor::new(bad));
         }
+    }
+
+    #[test]
+    fn zip_crc_tampering_is_rejected() {
+        let mut c = Cursor::new(sample(Kind::Zip));
+        let at = embed_placeholder(Kind::Zip, &mut c, &[3; 64]).unwrap();
+        let good = c.into_inner();
+        let local_crc = at.exclusions[0].start as usize;
+        let central_crc = at.exclusions[2].start as usize;
+
+        for offsets in [
+            vec![local_crc],
+            vec![central_crc],
+            vec![local_crc, central_crc],
+        ] {
+            let mut bad = good.clone();
+            for off in offsets {
+                bad[off] ^= 0xFF;
+            }
+            assert!(matches!(
+                read_payload(Kind::Zip, &mut Cursor::new(bad)),
+                Err(ArchiveError::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_remove_handles_local_extra_fields() {
+        let mut c = Cursor::new(sample(Kind::Zip));
+        let at = embed_placeholder(Kind::Zip, &mut c, &[5; 32]).unwrap();
+        let bytes = c.into_inner();
+        let extra = b"EXTR";
+        let name_end = LOCAL_LEN + ZIP_MANIFEST_PATH.len();
+        let mut with_extra = Vec::new();
+        with_extra.extend_from_slice(&bytes[..28]);
+        with_extra.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        with_extra.extend_from_slice(&bytes[LOCAL_LEN..name_end]);
+        with_extra.extend_from_slice(extra);
+        with_extra.extend_from_slice(&bytes[name_end..]);
+        let eocd_start = with_extra.len() - EOCD_LEN;
+        let old_dir_start = u32_at(&with_extra, eocd_start + 16);
+        with_extra[eocd_start + 16..eocd_start + 20]
+            .copy_from_slice(&(old_dir_start + extra.len() as u32).to_le_bytes());
+
+        assert!(at.payload.end > at.payload.start);
+        let (path, mut file) = temp(&with_extra, "zip-extra");
+        assert!(read_payload(Kind::Zip, &mut file).unwrap().is_some());
+        assert!(remove(Kind::Zip, &mut file).unwrap());
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), sample(Kind::Zip));
+        std::fs::remove_file(path).unwrap();
     }
 }
