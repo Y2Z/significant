@@ -101,11 +101,15 @@ fn run() -> Result<ExitCode> {
                 Err(_) => Trust::default(),
             };
             let Some(result) = significant::verify_with(file, &trust)? else {
-                println!("unsigned");
+                if *json {
+                    println!("{}", serde_json::json!({ "status": "unsigned" }));
+                } else {
+                    println!("unsigned");
+                }
                 return Ok(ExitCode::from(1));
             };
             if *json {
-                println!("{}", result.report);
+                print_verification_json(&result)?;
             } else {
                 print_verification(&result);
             }
@@ -150,6 +154,25 @@ fn run() -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_verification_json(result: &significant::Verification) -> Result<()> {
+    let c2pa: serde_json::Value = serde_json::from_str(&result.report)?;
+    let out = serde_json::json!({
+        "status": if result.intact { "intact" } else { "failed" },
+        "intact": result.intact,
+        "trusted": result.trusted,
+        "fingerprint": result.fingerprint.as_ref().map(|id| format!("sha256:{id}")),
+        "claimed_name": if result.trusted {
+            result.claimed_name.as_deref()
+        } else {
+            None
+        },
+        "problems": result.problems,
+        "c2pa": c2pa,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
 }
 
 fn print_verification(result: &significant::Verification) {

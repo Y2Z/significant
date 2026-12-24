@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use c2pa::{Builder, CallbackSigner, Context, HashRange, Reader, Settings, SigningAlg};
+use c2pa::{
+    Builder, CallbackSigner, Context, HashRange, Reader, Settings, SigningAlg, ValidationState,
+};
 use serde_json::{Value, json};
 
 pub mod archive;
@@ -32,6 +34,7 @@ const DIGITAL_SOURCE_TYPE: &str = "http://c2pa.org/digitalsourcetype/unknown";
 // straight after signing could reject them. `verify` still validates files.
 const UNTRUSTED_SIGNER: &str = "signingCredential.untrusted";
 const TRUSTED_SIGNER: &str = "signingCredential.trusted";
+const VALIDATED_SIGNATURE: &str = "claimSignature.validated";
 // c2pa has no handler for these containers, so it cannot locate the manifest
 // and reports this failure. `verify` performs the location check itself.
 const NO_HANDLER_LOCATION: &str = "data hash exclusion does not match the manifest location";
@@ -273,7 +276,7 @@ pub fn verify_with(path: &Path, trust: &Trust) -> Result<Option<Verification>> {
         }
     };
 
-    let state = format!("{:?}", reader.validation_state());
+    let state = reader.validation_state();
     let report = reader.json();
     let parsed: Value = serde_json::from_str(&report)?;
     let fingerprint = reader
@@ -281,7 +284,7 @@ pub fn verify_with(path: &Path, trust: &Trust) -> Result<Option<Verification>> {
         .and_then(|manifest| manifest.signature_info())
         .map(|info| trust::fingerprint(info.cert_chain().as_bytes()))
         .transpose()?;
-    let trusted = state == "Trusted"
+    let trusted = state == ValidationState::Trusted
         || has_success(&parsed, TRUSTED_SIGNER)
         || fingerprint
             .as_deref()
@@ -289,9 +292,15 @@ pub fn verify_with(path: &Path, trust: &Trust) -> Result<Option<Verification>> {
     let mut problems = problems(&parsed);
     problems.retain(|problem| !problem.starts_with(UNTRUSTED_SIGNER));
     let intact = match &expected {
-        None => state != "Invalid",
+        None => state != ValidationState::Invalid,
         Some(ranges) => {
             problems.retain(|problem| !problem.contains(NO_HANDLER_LOCATION));
+            if !parsed["validation_results"]["activeManifest"].is_object() {
+                problems.push("missing C2PA validation results".to_owned());
+            }
+            if !has_success(&parsed, VALIDATED_SIGNATURE) {
+                problems.push("claim signature was not validated".to_owned());
+            }
             let detailed: Value = serde_json::from_str(&reader.detailed_json())?;
             if !exclusions_are_exactly(&detailed, ranges) {
                 problems.push("hash exclusion is not exactly the manifest location".to_owned());
@@ -591,10 +600,18 @@ fn has_success(report: &Value, code: &str) -> bool {
 }
 
 fn problems(report: &Value) -> Vec<String> {
-    let failures = report["validation_results"]["activeManifest"]["failure"].as_array();
-    failures
+    let active = report["validation_results"]["activeManifest"]["failure"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let ingredients = report["validation_results"]["ingredientDeltas"]
+        .as_array()
         .into_iter()
         .flatten()
+        .filter_map(|delta| delta["validationDeltas"]["failure"].as_array())
+        .flatten();
+    active
+        .chain(ingredients)
         .map(
             |item| match (item["code"].as_str(), item["explanation"].as_str()) {
                 (Some(code), Some(text)) => format!("{code}: {text}"),
