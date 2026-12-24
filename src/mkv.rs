@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 pub const FILE_NAME: &str = "significant.c2pa";
@@ -33,6 +33,7 @@ const ID_FILE_NAME: u32 = 0x466E;
 const ID_FILE_MIME_TYPE: u32 = 0x4660;
 const ID_FILE_DATA: u32 = 0x465C;
 const ID_FILE_UID: u32 = 0x46AE;
+const ID_CRC32: u32 = 0xBF;
 
 #[derive(Debug)]
 pub enum MkvError {
@@ -86,6 +87,7 @@ struct Attachments {
     size: SizeField,
     end: u64,
     children: usize,
+    has_crc32: bool,
     manifest: Option<ManifestFile>,
 }
 
@@ -136,11 +138,19 @@ pub fn embed_placeholder<F: Read + Write + Seek>(
             (wrapper, None)
         }
         Some(a) if a.end == layout.file_len => {
+            if a.has_crc32 {
+                return Err(MkvError::Unsupported(
+                    "existing Attachments element has a CRC-32 checksum",
+                ));
+            }
             let old = a
                 .size
                 .value
                 .ok_or(MkvError::Unsupported("Attachments has unknown size"))?;
-            (Vec::new(), Some((a.size, old + file_total)))
+            let updated = old
+                .checked_add(file_total)
+                .ok_or(MkvError::Malformed("size overflow"))?;
+            (Vec::new(), Some((a.size, updated)))
         }
         Some(_) => {
             return Err(MkvError::Unsupported(
@@ -150,10 +160,14 @@ pub fn embed_placeholder<F: Read + Write + Seek>(
     };
 
     let added = prefix.len() as u64 + file_total;
-    let segment_patch = layout
-        .segment_size
-        .value
-        .map(|old| (layout.segment_size, old + added));
+    let segment_patch = match layout.segment_size.value {
+        Some(old) => Some((
+            layout.segment_size,
+            old.checked_add(added)
+                .ok_or(MkvError::Malformed("size overflow"))?,
+        )),
+        None => None,
+    };
     for (field, value) in attachments_patch.iter().chain(segment_patch.iter()) {
         encode_size_width(*value, field.width)?;
     }
@@ -228,6 +242,11 @@ pub fn remove(f: &mut File) -> Result<bool> {
     }
 
     let only_child = attachments.children == 1;
+    if !only_child && attachments.has_crc32 {
+        return Err(MkvError::Unsupported(
+            "existing Attachments element has a CRC-32 checksum",
+        ));
+    }
     let cut = if only_child {
         attachments.offset
     } else {
@@ -254,25 +273,26 @@ pub fn remove(f: &mut File) -> Result<bool> {
 }
 
 fn locate<R: Read + Seek>(r: &mut R) -> Result<Layout> {
+    let mut r = BufReader::new(r);
     let file_len = r.seek(SeekFrom::End(0))?;
     r.seek(SeekFrom::Start(0))?;
+    let mut pos = 0u64;
 
-    let (id, size) = read_header(r, file_len)?;
+    let (id, size) = read_header(&mut r, &mut pos, file_len)?;
     if id != ID_EBML {
         return Err(MkvError::Malformed("missing EBML header"));
     }
     let size = size
         .value
         .ok_or(MkvError::Malformed("EBML header has unknown size"))?;
-    r.seek(SeekFrom::Current(
-        i64::try_from(size).map_err(|_| MkvError::Malformed("size overflow"))?,
-    ))?;
+    pos = element_end(pos, size, file_len)?;
+    r.seek(SeekFrom::Start(pos))?;
 
-    let (id, segment_size) = read_header(r, file_len)?;
+    let (id, segment_size) = read_header(&mut r, &mut pos, file_len)?;
     if id != ID_SEGMENT {
         return Err(MkvError::Unsupported("expected Segment after EBML header"));
     }
-    let segment_data = r.stream_position()?;
+    let segment_data = pos;
     let end = match segment_size.value {
         Some(size) => segment_data
             .checked_add(size)
@@ -287,14 +307,13 @@ fn locate<R: Read + Seek>(r: &mut R) -> Result<Layout> {
     }
 
     let mut attachments = None;
-    let mut pos = segment_data;
     while pos < end {
-        r.seek(SeekFrom::Start(pos))?;
-        let (id, size) = read_header(r, end)?;
-        let data = r.stream_position()?;
+        let elem_offset = pos;
+        let (id, size) = read_header(&mut r, &mut pos, end)?;
+        let data = pos;
         let next = match size.value {
             Some(value) => element_end(data, value, end)?,
-            None if id == ID_CLUSTER => skip_unknown_cluster(r, data, end)?,
+            None if id == ID_CLUSTER => skip_unknown_cluster(&mut r, data, end)?,
             None => {
                 return Err(MkvError::Unsupported(
                     "unknown-size element other than Cluster",
@@ -305,9 +324,10 @@ fn locate<R: Read + Seek>(r: &mut R) -> Result<Layout> {
             if attachments.is_some() {
                 return Err(MkvError::Unsupported("more than one Attachments element"));
             }
-            attachments = Some(read_attachments(r, pos, size, data, next)?);
+            attachments = Some(read_attachments(&mut r, elem_offset, size, data, next)?);
         }
         pos = next;
+        r.seek(SeekFrom::Start(pos))?;
     }
 
     Ok(Layout {
@@ -326,16 +346,19 @@ fn read_attachments<R: Read + Seek>(
 ) -> Result<Attachments> {
     let mut pos = data;
     let mut children = 0;
+    let mut has_crc32 = false;
     let mut manifest = None;
     while pos < end {
-        r.seek(SeekFrom::Start(pos))?;
-        let (id, child_size) = read_header(r, end)?;
-        let child_data = r.stream_position()?;
+        let child_offset = pos;
+        let (id, child_size) = read_header(r, &mut pos, end)?;
+        let child_data = pos;
         let value = child_size
             .value
             .ok_or(MkvError::Malformed("unknown-size attachment"))?;
         let child_end = element_end(child_data, value, end)?;
-        if id == ID_ATTACHED_FILE {
+        if id == ID_CRC32 {
+            has_crc32 = true;
+        } else if id == ID_ATTACHED_FILE {
             children += 1;
             if let Some(payload) = read_attached_file(r, child_data, child_end)? {
                 if manifest.is_some() {
@@ -344,18 +367,20 @@ fn read_attachments<R: Read + Seek>(
                     ));
                 }
                 manifest = Some(ManifestFile {
-                    element: pos..child_end,
+                    element: child_offset..child_end,
                     payload,
                 });
             }
         }
         pos = child_end;
+        r.seek(SeekFrom::Start(pos))?;
     }
     Ok(Attachments {
         offset,
         size,
         end,
         children,
+        has_crc32,
         manifest,
     })
 }
@@ -368,20 +393,31 @@ fn read_attached_file<R: Read + Seek>(
     let mut pos = start;
     let (mut name, mut mime, mut payload) = (None, None, None);
     while pos < end {
-        r.seek(SeekFrom::Start(pos))?;
-        let (id, size) = read_header(r, end)?;
-        let data = r.stream_position()?;
+        let (id, size) = read_header(r, &mut pos, end)?;
+        let data = pos;
         let value = size
             .value
             .ok_or(MkvError::Malformed("unknown-size attachment field"))?;
         let next = element_end(data, value, end)?;
         match id {
-            ID_FILE_NAME if value <= 256 => name = Some(read_bytes(r, value)?),
-            ID_FILE_MIME_TYPE if value <= 256 => mime = Some(read_bytes(r, value)?),
-            ID_FILE_DATA => payload = Some(data..next),
-            _ => {}
+            ID_FILE_NAME if value <= 256 => {
+                name = Some(read_bytes(r, value)?);
+                pos = next;
+            }
+            ID_FILE_MIME_TYPE if value <= 256 => {
+                mime = Some(read_bytes(r, value)?);
+                pos = next;
+            }
+            ID_FILE_DATA => {
+                payload = Some(data..next);
+                pos = next;
+                r.seek(SeekFrom::Start(pos))?;
+            }
+            _ => {
+                pos = next;
+                r.seek(SeekFrom::Start(pos))?;
+            }
         }
-        pos = next;
     }
     let matches = name.as_deref() == Some(FILE_NAME.as_bytes())
         && mime.as_deref() == Some(MIME_TYPE.as_bytes());
@@ -397,15 +433,16 @@ fn read_bytes<R: Read>(r: &mut R, len: u64) -> Result<Vec<u8>> {
 fn skip_unknown_cluster<R: Read + Seek>(r: &mut R, data: u64, end: u64) -> Result<u64> {
     let mut pos = data;
     while pos < end {
-        r.seek(SeekFrom::Start(pos))?;
-        let (id, size) = read_header(r, end)?;
+        let elem_offset = pos;
+        let (id, size) = read_header(r, &mut pos, end)?;
         if is_segment_child(id) {
-            return Ok(pos);
+            return Ok(elem_offset);
         }
         let value = size
             .value
             .ok_or(MkvError::Malformed("unknown-size element in Cluster"))?;
-        pos = element_end(r.stream_position()?, value, end)?;
+        pos = element_end(pos, value, end)?;
+        r.seek(SeekFrom::Start(pos))?;
     }
     Ok(end)
 }
@@ -434,35 +471,35 @@ fn element_end(data: u64, size: u64, limit: u64) -> Result<u64> {
     Ok(end)
 }
 
-fn read_header<R: Read + Seek>(r: &mut R, limit: u64) -> Result<(u32, SizeField)> {
-    let id = read_id(r, limit)?;
-    let size = read_size(r, limit)?;
+fn read_header<R: Read>(r: &mut R, pos: &mut u64, limit: u64) -> Result<(u32, SizeField)> {
+    let id = read_id(r, pos, limit)?;
+    let size = read_size(r, pos, limit)?;
     Ok((id, size))
 }
 
-fn read_id<R: Read + Seek>(r: &mut R, limit: u64) -> Result<u32> {
-    let first = read_u8(r, limit)?;
+fn read_id<R: Read>(r: &mut R, pos: &mut u64, limit: u64) -> Result<u32> {
+    let first = read_u8(r, pos, limit)?;
     let width = first.leading_zeros() + 1;
     if width > 4 {
         return Err(MkvError::Malformed("invalid element ID"));
     }
     let mut id = u32::from(first);
     for _ in 1..width {
-        id = (id << 8) | u32::from(read_u8(r, limit)?);
+        id = (id << 8) | u32::from(read_u8(r, pos, limit)?);
     }
     Ok(id)
 }
 
-fn read_size<R: Read + Seek>(r: &mut R, limit: u64) -> Result<SizeField> {
-    let offset = r.stream_position()?;
-    let first = read_u8(r, limit)?;
+fn read_size<R: Read>(r: &mut R, pos: &mut u64, limit: u64) -> Result<SizeField> {
+    let offset = *pos;
+    let first = read_u8(r, pos, limit)?;
     let width = first.leading_zeros() as u8 + 1;
     if width > 8 {
         return Err(MkvError::Malformed("invalid element size"));
     }
     let mut value = u64::from(first) & (0xFFu64 >> width);
     for _ in 1..width {
-        value = (value << 8) | u64::from(read_u8(r, limit)?);
+        value = (value << 8) | u64::from(read_u8(r, pos, limit)?);
     }
     let unknown = value == (1u64 << (7 * u32::from(width))) - 1;
     Ok(SizeField {
@@ -472,12 +509,13 @@ fn read_size<R: Read + Seek>(r: &mut R, limit: u64) -> Result<SizeField> {
     })
 }
 
-fn read_u8<R: Read + Seek>(r: &mut R, limit: u64) -> Result<u8> {
-    if r.stream_position()? >= limit {
+fn read_u8<R: Read>(r: &mut R, pos: &mut u64, limit: u64) -> Result<u8> {
+    if *pos >= limit {
         return Err(MkvError::Malformed("unexpected end of element"));
     }
     let mut byte = [0];
     r.read_exact(&mut byte)?;
+    *pos += 1;
     Ok(byte[0])
 }
 
@@ -628,5 +666,21 @@ mod tests {
         huge.extend(encode_id(ID_SEGMENT));
         huge.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
         assert!(locate(&mut Cursor::new(huge)).is_err());
+    }
+
+    #[test]
+    fn attachments_with_crc32_is_refused() {
+        let mut segment = element(ID_INFO, b"info");
+        segment.extend(element(ID_CLUSTER, b"frames"));
+        let mut att_body = element(ID_CRC32, &[0x12, 0x34, 0x56, 0x78]);
+        att_body.extend(element(ID_ATTACHED_FILE, &element(ID_FILE_NAME, b"cover.jpg")));
+        segment.extend(element(ID_ATTACHMENTS, &att_body));
+        let mut file = element(ID_EBML, b"hdr");
+        file.extend(element(ID_SEGMENT, &segment));
+        let mut c = Cursor::new(file);
+        assert!(matches!(
+            embed_placeholder(&mut c, b"store"),
+            Err(MkvError::Unsupported(_))
+        ));
     }
 }
