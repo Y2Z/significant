@@ -1,5 +1,6 @@
 //! Signing keys. `DeviceKey` is the seam for phone hardware.
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use p256::ecdsa::signature::Signer as _;
@@ -51,17 +52,11 @@ impl FileKey {
     /// Processes starting at the same time all end up with the same key. The
     /// lock is released by the operating system, even after a crash.
     pub fn load_or_create(dir: &Path) -> Result<(Self, Option<String>), Error> {
-        fs::create_dir_all(dir)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK))?;
-        lock.lock()?;
+        let _lock = lock_dir(dir)?;
         if dir.join(LEAF_KEY).exists() {
             return Ok((Self::load(dir)?, None));
         }
-        let fingerprint = generate(dir, false)?;
+        let fingerprint = generate_locked(dir, false)?;
         Ok((Self::load(dir)?, Some(fingerprint)))
     }
 }
@@ -87,16 +82,31 @@ pub fn default_key_dir() -> Result<PathBuf, Error> {
 
 /// Creates a device CA and a leaf certificate. Returns the device fingerprint.
 pub fn generate(dir: &Path, force: bool) -> Result<String, Error> {
+    let _lock = lock_dir(dir)?;
+    generate_locked(dir, force)
+}
+
+fn lock_dir(dir: &Path) -> Result<fs::File, Error> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn generate_locked(dir: &Path, force: bool) -> Result<String, Error> {
     if dir.join(LEAF_KEY).exists() && !force {
         return Err(Error::KeyExists(dir.to_path_buf()));
     }
-    fs::create_dir_all(dir)?;
 
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(key_error)?;
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(key_error)?;
 
     let mut ca = params("significant device CA")?;
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let ca_cert = ca.self_signed(&ca_key).map_err(key_error)?;
 
@@ -111,9 +121,9 @@ pub fn generate(dir: &Path, force: bool) -> Result<String, Error> {
 
     // The key is written last, so its presence means the set is complete.
     let chain = format!("{}{}", leaf_cert.pem(), ca_cert.pem());
-    fs::write(dir.join(CHAIN), &chain)?;
-    fs::write(dir.join(AUTHORITY), ca_cert.pem())?;
-    write_private(&dir.join(LEAF_KEY), leaf_key.serialize_pem().as_bytes())?;
+    write_atomic(dir, CHAIN, chain.as_bytes(), false)?;
+    write_atomic(dir, AUTHORITY, ca_cert.pem().as_bytes(), false)?;
+    write_atomic(dir, LEAF_KEY, leaf_key.serialize_pem().as_bytes(), true)?;
     crate::trust::fingerprint(chain.as_bytes())
 }
 
@@ -134,23 +144,20 @@ fn key_error(error: impl std::fmt::Display) -> Error {
     Error::Key(error.to_string())
 }
 
-#[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    fs::write(path, bytes)?;
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8], private: bool) -> Result<(), Error> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if private { 0o600 } else { 0o644 };
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    temp.persist(dir.join(name))
+        .map_err(|e| Error::Io(e.error))?;
     Ok(())
 }
 
@@ -190,5 +197,19 @@ mod tests {
                 .iter()
                 .all(|(key, _)| key.certificate_chain_pem() == chain)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_regenerate_tightens_private_key_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        generate(&keys, false).unwrap();
+        let key_path = keys.join(LEAF_KEY);
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        generate(&keys, true).unwrap();
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
