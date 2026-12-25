@@ -223,9 +223,7 @@ impl SignificantApp {
                 self.trust = trust;
             }
             Err(error) => {
-                self.notice = Some(Notice::error(format!(
-                    "Failed to load trust list: {error}"
-                )));
+                self.notice = Some(Notice::error(format!("Failed to load trust list: {error}")));
             }
         }
     }
@@ -307,7 +305,9 @@ impl SignificantApp {
             }
         }
         self.busy = Some(("Verifying".to_owned(), 0, paths.len()));
-        let _ = self.work_tx.send(WorkKind::Verify(paths, self.trust.clone()));
+        let _ = self
+            .work_tx
+            .send(WorkKind::Verify(paths, self.trust.clone()));
     }
 
     fn verify_all(&mut self) {
@@ -438,9 +438,7 @@ impl SignificantApp {
                 }
                 WorkEvent::KeyCreated(id) => {
                     self.own_fingerprint = Some(id.clone());
-                    self.notice = Some(Notice::info(format!(
-                        "Created signing key sha256:{id}"
-                    )));
+                    self.notice = Some(Notice::info(format!("Created signing key sha256:{id}")));
                 }
                 WorkEvent::FileStatus { path, status } => {
                     if let Some(entry) = self.files.iter_mut().find(|e| e.path == path) {
