@@ -26,6 +26,8 @@ default = ["cli", "mkv"]
 bin = []
 # Command-line interface.
 cli = ["bin", "dep:anyhow", "dep:clap"]
+# Graphical interface (launches when invoked with no arguments).
+gui = ["bin", "dep:eframe", "dep:rfd"]
 # Signing Matroska video. C2PA defines no MKV embedding, so this is specific to
 # significant and other C2PA tools will not read these signatures.
 mkv = []
@@ -34,9 +36,17 @@ mkv = []
 anyhow = { version = "1", optional = true }
 c2pa = { version = "0.91.7", features = ["file_io"] }
 clap = { version = "4", features = ["derive"], optional = true }
+eframe = { version = "0.38", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+], optional = true }
 pem = "3"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rcgen = "0.13"
+rfd = { version = "0.18", optional = true }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
