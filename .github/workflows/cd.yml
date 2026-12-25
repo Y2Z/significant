@@ -37,7 +37,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --locked
+      - name: Install GUI build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev pkg-config
+      - run: cargo build --release --locked --features gui
       - name: Attach the binary and its checksum to the release
         shell: bash
         env:
@@ -60,5 +67,5 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
-      - run: cargo about generate --locked --fail about.hbs --output-file THIRD-PARTY-LICENSES.txt
+      - run: cargo about generate --locked --fail --features gui about.hbs --output-file THIRD-PARTY-LICENSES.txt
       - run: gh release upload "$TAG" THIRD-PARTY-LICENSES.txt --clobber
