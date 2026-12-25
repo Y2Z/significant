@@ -783,6 +783,16 @@ fn problems(report: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` when `path` has a file extension `significant` can verify.
+pub fn is_supported(path: &Path) -> bool {
+    media_type(path).is_ok()
+}
+
+/// Returns `true` when `path` can be signed, unsigned, or restored.
+pub fn is_writable(path: &Path) -> bool {
+    writable_type(path).is_ok()
+}
+
 /// c2pa reads camera RAW manifests but has no writer for these types.
 fn writable_type(path: &Path) -> Result<&'static str> {
     let format = media_type(path)?;
@@ -1080,7 +1090,15 @@ mod tests {
                 restore(&path, &keys),
                 Err(Error::ReadOnlyFormat(_))
             ));
+            assert!(is_supported(&path));
+            assert!(!is_writable(&path));
         }
+        assert!(is_supported(Path::new("photo.png")));
+        assert!(is_writable(Path::new("photo.png")));
+        assert!(is_supported(Path::new("bundle.tar.gz")));
+        assert!(is_writable(Path::new("bundle.tar.gz")));
+        assert!(!is_supported(Path::new("notes.txt")));
+        assert!(!is_writable(Path::new("notes.txt")));
     }
 
     #[test]
