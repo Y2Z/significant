@@ -29,16 +29,22 @@ Sony ARW and Nikon NEF files can only be verified. `c2pa` does not write them, s
 
 MKV has no C2PA mapping, so `significant` stores the manifest store as a
 Matroska attachment named `significant.c2pa`. Other C2PA tools will not find it.
-This is the `mkv` feature, on by default. To build without it:
+This is the `mkv` feature, on by default. To build the CLI without it:
 
-    cargo install significant --no-default-features
+    cargo install significant --no-default-features --features cli
 
 ## Install
 
 Download a binary for Linux, macOS or Windows from the
 [releases page](https://github.com/Y2Z/significant/releases), or use Cargo:
 
-    cargo install significant
+    cargo install significant                  # CLI (default: cli + mkv)
+    cargo install significant --features gui   # hybrid CLI + GUI
+
+Release binaries include both the CLI and the GUI: running `significant` with no
+arguments opens the graphical interface (when a display is available), while
+passing arguments runs the CLI. To use `significant` as a Rust library only,
+disable default features (`default-features = false`).
 
 On Linux and macOS, make a downloaded binary executable with `chmod +x`. The macOS and
 Windows binaries are not code-signed, so those systems may warn about them. Each release
@@ -148,7 +154,8 @@ privacy-sensitive app may prefer a new key for each file.
     scripts/smoke.sh
 
 `examples/mkv_attach.rs` exercises the Matroska layer without C2PA. Run
-`cargo test --no-default-features` to test a build without MKV.
+`cargo test --no-default-features` to test the bare library build, and
+`cargo check --features gui` to check the hybrid CLI+GUI build.
 
 ## License
 
