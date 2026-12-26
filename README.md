@@ -9,7 +9,8 @@ Sign if I can't. Sign and verify media files in place, with no sidecar files.
 
 `sign`, `verify`, `unsign` and `ranges` accept multiple files in one command.
 `sign` also supports `--tsa-url <URL>` for RFC 3161 timestamps, `--title <TEXT>`,
-and `--no-title` to omit the filename from the manifest.
+and `--no-title` to omit the filename from the manifest. `verify --json` prints
+machine-readable JSON.
 
 `unsign` saves the manifest as `video.mp4.c2pa`. `restore` puts it back if it
 still matches the file. The saved manifest identifies the signing device, so
@@ -43,8 +44,13 @@ Download a binary for Linux, macOS or Windows from the
 
 Release binaries include both the CLI and the GUI: running `significant` with no
 arguments opens the graphical interface (when a display is available), while
-passing arguments runs the CLI. To use `significant` as a Rust library only,
-disable default features (`default-features = false`).
+passing arguments runs the CLI. The GUI verifies dropped files and folders without
+modifying them, and can sign, unsign, restore, and manage keys and trust. Building
+`--features gui` from source on Linux requires X11/Wayland, OpenGL, and GTK 3
+development packages (`pkg-config`, `libxkbcommon-dev`, `libwayland-dev`,
+`libx11-dev`, `libxcb1-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`, `libgtk-3-dev`
+on Debian/Ubuntu). To use `significant` as a Rust library only, disable default
+features (`default-features = false`).
 
 On Linux and macOS, make a downloaded binary executable with `chmod +x`. The macOS and
 Windows binaries are not code-signed, so those systems may warn about them. Each release
@@ -119,7 +125,8 @@ Early prototype.
 - A signature shows that a key signed the bytes. It does not prove that a camera
   captured them, or who owns the key.
 - `identity: unknown` means the signer is not on your trust list.
-- Certificate revocation and trusted timestamps are not checked.
+- Certificate revocation is not checked, and embedded RFC 3161 timestamps are not
+  verified against a separate TSA trust list.
 - Changing the file breaks the signature. Re-encoding does this, and remuxing an MKV also drops the attachment.
 - `unsign` keeps the media, but MP3, FLAC, TIFF-based and SVG files may not return
   byte for byte.
