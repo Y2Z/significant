@@ -28,18 +28,12 @@ Sony ARW and Nikon NEF files can only be verified. `c2pa` does not write them, s
 
 `scripts/smoke.sh` tests each format it can generate and reports any it skips.
 
-MKV has no C2PA mapping, so `significant` stores the manifest store as a
-Matroska attachment named `significant.c2pa`. Other C2PA tools will not find it.
-This is the `mkv` feature, on by default. To build the CLI without it:
-
-    cargo install significant --no-default-features --features cli
-
 ## Install
 
 Download a binary for Linux, macOS or Windows from the
 [releases page](https://github.com/Y2Z/significant/releases), or use Cargo:
 
-    cargo install significant                  # CLI (default: cli + mkv)
+    cargo install significant                  # CLI (default)
     cargo install significant --features gui   # hybrid CLI + GUI
 
 Release binaries include both the CLI and the GUI: running `significant` with no
@@ -127,7 +121,7 @@ Early prototype.
 - `identity: unknown` means the signer is not on your trust list.
 - Certificate revocation is not checked, and embedded RFC 3161 timestamps are not
   verified against a separate TSA trust list.
-- Changing the file breaks the signature. Re-encoding does this, and remuxing an MKV also drops the attachment.
+- Changing the file breaks the signature. Re-encoding does this.
 - `unsign` keeps the media, but MP3, FLAC, TIFF-based and SVG files may not return
   byte for byte.
 - `restore` does not work on TIFF or DNG, because signing rearranges those files.
@@ -136,7 +130,6 @@ Early prototype.
 - `ranges` reports an error for GIF, SVG, and JPEGs whose manifest exceeds one APP11 segment (~64 KiB), which do not keep a manifest in one block.
 - Verification covers the media and the signed claims. Some JUMBF box length
   fields in the manifest are not signed, so a change there is not reported.
-- MKV files with an existing Attachments element are refused unless it is last and has no CRC-32 element, and `SeekHead` is not updated.
 
 ## Phone design
 
@@ -160,8 +153,7 @@ privacy-sensitive app may prefer a new key for each file.
     cargo build
     scripts/smoke.sh
 
-`examples/mkv_attach.rs` exercises the Matroska layer without C2PA. Run
-`cargo test --no-default-features` to test the bare library build, and
+Run `cargo test --no-default-features` to test the bare library build, and
 `cargo check --features gui` to check the hybrid CLI+GUI build.
 
 ## License

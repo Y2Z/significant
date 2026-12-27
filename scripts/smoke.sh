@@ -147,22 +147,12 @@ sys.exit(state == "Invalid" or any(code != "signingCredential.untrusted" for cod
 }
 
 ffmpeg -v error -f lavfi -i testsrc=d=2:s=320x240:r=30 -f lavfi -i sine=d=2 -c:v libx264 -c:a aac -pix_fmt yuv420p a.mp4
-ffmpeg -v error -f lavfi -i testsrc=d=2:s=320x240:r=30 -f lavfi -i sine=d=2 -c:v libx264 -c:a aac a.mkv
 ffmpeg -v error -f lavfi -i testsrc=s=320x240 -frames:v 1 a.png
 ffmpeg -v error -f lavfi -i testsrc=s=320x240 -frames:v 1 a.jpg
 ffmpeg -v error -f lavfi -i sine=d=2 -c:a libmp3lame a.mp3
 
-# MKV support is an optional feature, on by default.
-if "$BIN" verify a.mkv 2>&1 | grep -q 'unsupported file type'; then
-  has_mkv=false
-  echo "skip  MKV support not built"
-else
-  has_mkv=true
-fi
-
 # Makes optional samples. A format that cannot be generated is reported, not failed.
 media_files="a.png a.jpg a.mp4 a.mp3"
-if $has_mkv; then media_files="$media_files a.mkv"; else refuse "MKV refused without the feature" "$BIN" sign a.mkv; fi
 sample() {
   name=$1; shift
   if "$@" >/dev/null 2>&1 && [ -s "$name" ]; then
@@ -348,11 +338,6 @@ refuse "unknown signer fails --require-trust" "$BIN" verify --require-trust t.pn
 check  "unknown signer stays intact" "$BIN" verify t.png
 check  "trust a device" "$BIN" trust "$fingerprint"
 check  "trusted device passes" "$BIN" verify --require-trust t.png
-if $has_mkv; then
-  cp orig-a.mkv t.mkv
-  "$BIN" sign t.mkv >/dev/null
-  check "trusted device covers MKV" "$BIN" verify --require-trust t.mkv
-fi
 refuse "other device stays unknown" "$BIN" verify --require-trust o.png
 check  "trust an authority" "$BIN" --key-dir list trust other/device-ca.pem
 check  "authority covers its signer" "$BIN" --key-dir list verify --require-trust o.png
@@ -391,7 +376,7 @@ for f in $media_files $archives; do
   cp "orig-$f" "$target"
   "$BIN" sign "$target" >/dev/null || { echo "FAIL  sign $target"; fail=1; continue; }
   cp "$target" "held-$f"
-  if command -v c2patool >/dev/null && [[ " $media_files " == *" $f "* ]] && [ "$f" != a.mkv ]; then
+  if command -v c2patool >/dev/null && [[ " $media_files " == *" $f "* ]]; then
     if third_party "$target"; then echo "ok    c2patool accepts $f"; else echo "FAIL  c2patool rejects $f"; fail=1; fi
   elif ! command -v c2patool >/dev/null; then
     echo "skip  c2patool not installed"

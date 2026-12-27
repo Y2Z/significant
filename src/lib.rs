@@ -1,5 +1,5 @@
-//! Sign and verify media files in place, using C2PA where it defines a
-//! format and a `significant` attachment for Matroska.
+//! Sign and verify files in place, using C2PA where it defines a format
+//! and appended frames for TAR-family archives.
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, Write as _};
 use std::ops::Range;
@@ -13,8 +13,6 @@ use serde_json::{Value, json};
 
 pub mod archive;
 pub mod keys;
-#[cfg(feature = "mkv")]
-pub mod mkv;
 mod paths;
 pub mod riff;
 pub mod trust;
@@ -22,8 +20,6 @@ pub mod trust;
 pub use keys::{DeviceKey, FileKey};
 pub use trust::{Added, Removed, Trust};
 
-#[cfg(feature = "mkv")]
-const MKV_MIME: &str = "video/x-matroska";
 const RAW_STORE_MIME: &str = "application/c2pa";
 
 /// Default C2PA digital source type used when capture provenance is unknown.
@@ -51,9 +47,6 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error("C2PA error: {0}")]
     C2pa(#[from] c2pa::Error),
-    #[error(transparent)]
-    #[cfg(feature = "mkv")]
-    Mkv(#[from] mkv::MkvError),
     #[error(transparent)]
     Archive(#[from] archive::ArchiveError),
     #[error(transparent)]
@@ -88,91 +81,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A format `significant` embeds itself because c2pa has no handler for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Carrier {
-    #[cfg(feature = "mkv")]
-    Mkv,
-    Archive(archive::Kind),
-}
-
-/// Where a carrier put a manifest.
-enum Placement {
-    #[cfg(feature = "mkv")]
-    Mkv(mkv::Embedded),
-    Archive(archive::Embedded),
-}
-
-impl Placement {
-    fn payload(&self) -> Range<u64> {
-        match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv(at) => at.payload.clone(),
-            Self::Archive(at) => at.payload.clone(),
-        }
-    }
-
-    fn exclusions(&self) -> Vec<Range<u64>> {
-        match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv(at) => vec![at.payload.clone()],
-            Self::Archive(at) => at.exclusions.clone(),
-        }
-    }
-
-    fn write(&self, file: &mut File, store: &[u8]) -> Result<()> {
-        match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv(at) => mkv::write_payload(file, at, store)?,
-            Self::Archive(at) => archive::write_payload(file, at, store)?,
-        }
-        Ok(())
-    }
-}
-
-impl Carrier {
-    fn embed(self, file: &mut File, bytes: &[u8]) -> Result<Placement> {
-        Ok(match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv => Placement::Mkv(mkv::embed_placeholder(file, bytes)?),
-            Self::Archive(kind) => {
-                Placement::Archive(archive::embed_placeholder(kind, file, bytes)?)
-            }
-        })
-    }
-
-    fn read(self, file: &mut File) -> Result<Option<(Vec<u8>, Placement)>> {
-        Ok(match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv => mkv::read_payload(file)?.map(|(store, at)| (store, Placement::Mkv(at))),
-            Self::Archive(kind) => archive::read_payload(kind, file)?
-                .map(|(store, at)| (store, Placement::Archive(at))),
-        })
-    }
-
-    fn remove(self, file: &mut File) -> Result<()> {
-        match self {
-            #[cfg(feature = "mkv")]
-            Self::Mkv => {
-                mkv::remove(file)?;
-            }
-            Self::Archive(kind) => {
-                archive::remove(kind, file)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn carrier(path: &Path) -> Option<Carrier> {
-    if let Some((kind, _)) = file_name(path).and_then(archive::Kind::from_name) {
-        return Some(Carrier::Archive(kind));
-    }
-    #[cfg(feature = "mkv")]
-    if media_type(path).ok() == Some(MKV_MIME) {
-        return Some(Carrier::Mkv);
-    }
-    None
+/// Returns the custom archive carrier for formats `c2pa` has no handler for.
+fn carrier(path: &Path) -> Option<archive::Kind> {
+    file_name(path)
+        .and_then(archive::Kind::from_name)
+        .map(|(kind, _)| kind)
 }
 
 fn file_name(path: &Path) -> Option<&str> {
@@ -312,18 +225,18 @@ fn hash_ranges(ranges: &[Range<u64>]) -> Vec<HashRange> {
 /// hash.
 fn sign_custom(
     builder: &mut Builder,
-    carrier: Carrier,
+    carrier: archive::Kind,
     format: &str,
     file: &mut File,
     exclusions: impl Fn(&[Range<u64>]) -> Vec<HashRange>,
 ) -> Result<()> {
     let placeholder = builder.placeholder(RAW_STORE_MIME)?;
-    let at = carrier.embed(file, &placeholder)?;
-    builder.set_data_hash_exclusions(exclusions(&at.exclusions()))?;
+    let at = archive::embed_placeholder(carrier, file, &placeholder)?;
+    builder.set_data_hash_exclusions(exclusions(&at.exclusions))?;
     file.rewind()?;
     builder.update_hash_from_stream(format, &mut *file)?;
     let store = builder.sign_embeddable(RAW_STORE_MIME)?;
-    at.write(file, &store)?;
+    archive::write_payload(file, &at, &store)?;
     file.sync_all()?;
     Ok(())
 }
@@ -343,10 +256,10 @@ pub fn verify_with(path: &Path, trust: &Trust) -> Result<Option<Verification>> {
     let mut file = File::open(path)?;
     let mut expected = None;
     let reader = if let Some(carrier) = carrier(path) {
-        let Some((store, at)) = carrier.read(&mut file)? else {
+        let Some((store, at)) = archive::read_payload(carrier, &mut file)? else {
             return Ok(None);
         };
-        expected = Some(at.exclusions());
+        expected = Some(at.exclusions);
         file.rewind()?;
         reader.with_manifest_data_and_stream(&store, format, &mut file)?
     } else {
@@ -438,7 +351,7 @@ pub fn manifest_ranges(path: &Path) -> Result<Option<Vec<Range<u64>>>> {
     let format = media_type(path)?;
     let mut file = File::open(path)?;
     if let Some(carrier) = carrier(path) {
-        return Ok(carrier.read(&mut file)?.map(|(_, at)| vec![at.payload()]));
+        return Ok(archive::read_payload(carrier, &mut file)?.map(|(_, at)| vec![at.payload]));
     }
 
     let store = match c2pa::jumbf_io::load_jumbf_from_stream(format, &mut file) {
@@ -542,7 +455,7 @@ pub fn unsign(path: &Path, manifest_out: Option<&Path>, overwrite: bool) -> Resu
     fs::copy(&dest, output.path())?;
     if let Some(carrier) = carrier(path) {
         let mut file = File::options().read(true).write(true).open(output.path())?;
-        carrier.remove(&mut file)?;
+        archive::remove(carrier, &mut file)?;
         file.sync_all()?;
     } else if is_riff(format) {
         let mut file = File::options().read(true).write(true).open(output.path())?;
@@ -590,7 +503,7 @@ pub fn restore(path: &Path, manifest: &Path) -> Result<()> {
     if let Some(carrier) = carrier(path) {
         fs::copy(&dest, output.path())?;
         let mut file = File::options().read(true).write(true).open(output.path())?;
-        carrier.embed(&mut file, &store)?;
+        archive::embed_placeholder(carrier, &mut file, &store)?;
         file.sync_all()?;
     } else {
         let mut source = File::open(&dest)?;
@@ -620,8 +533,7 @@ fn is_riff(format: &str) -> bool {
 fn read_store(path: &Path, format: &str) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
     if let Some(carrier) = carrier(path) {
-        return Ok(carrier
-            .read(&mut file)?
+        return Ok(archive::read_payload(carrier, &mut file)?
             .ok_or(c2pa::Error::JumbfNotFound)?
             .0);
     }
@@ -646,7 +558,7 @@ fn is_signed(path: &Path) -> Result<bool> {
     let format = media_type(path)?;
     let mut file = File::open(path)?;
     if let Some(carrier) = carrier(path) {
-        return Ok(carrier.read(&mut file)?.is_some());
+        return Ok(archive::read_payload(carrier, &mut file)?.is_some());
     }
     match c2pa::jumbf_io::load_jumbf_from_stream(format, &mut file) {
         Ok(_) => Ok(true),
@@ -811,8 +723,6 @@ fn media_type(path: &Path) -> Result<&'static str> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match extension.as_deref() {
-        #[cfg(feature = "mkv")]
-        Some("mkv") => Ok(MKV_MIME),
         Some("mp4" | "m4v") => Ok("video/mp4"),
         Some("mov") => Ok("video/quicktime"),
         Some("png") => Ok("image/png"),
@@ -868,25 +778,12 @@ fn replace(output: tempfile::NamedTempFile, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "mkv")]
-    fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut out = id.to_vec();
-        out.push(0x01);
-        out.extend_from_slice(&(data.len() as u64).to_be_bytes()[1..]);
-        out.extend_from_slice(data);
-        out
+    fn sample_tar() -> Vec<u8> {
+        let mut tar = vec![0x42; 1024];
+        tar.extend_from_slice(&[0; 1024]);
+        tar
     }
 
-    #[cfg(feature = "mkv")]
-    fn sample_mkv() -> Vec<u8> {
-        let mut segment = element(&[0x15, 0x49, 0xA9, 0x66], b"info");
-        segment.extend(element(&[0x1F, 0x43, 0xB6, 0x75], &[0x42; 4096]));
-        let mut file = element(&[0x1A, 0x45, 0xDF, 0xA3], b"hdr");
-        file.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment));
-        file
-    }
-
-    #[cfg(feature = "mkv")]
     /// Signs like a dishonest key holder choosing their own exclusions.
     fn signed_with(
         exclusions: impl Fn(&Range<u64>) -> Vec<HashRange>,
@@ -896,21 +793,28 @@ mod tests {
         let keys = dir.path().join("keys");
         keys::generate(&keys, false).unwrap();
         let key: Arc<dyn DeviceKey> = Arc::new(FileKey::load(&keys).unwrap());
-        let path = dir.path().join("video.mkv");
-        let original = sample_mkv();
+        let path = dir.path().join("sample.tar");
+        let original = sample_tar();
         fs::write(&path, &original).unwrap();
 
+        let format = archive::Kind::Tar.media_type();
         let options = SignOptions::default();
         let context = signing_context(key, &options).unwrap();
         let mut builder = Builder::from_shared_context(&context)
-            .with_definition(definition(&path, MKV_MIME, &options))
+            .with_definition(definition(&path, format, &options))
             .unwrap();
         let mut file = File::options().read(true).write(true).open(&path).unwrap();
-        sign_custom(&mut builder, Carrier::Mkv, MKV_MIME, &mut file, exclusions).unwrap();
-        (dir, path, original.len() as u64 - 100)
+        sign_custom(
+            &mut builder,
+            archive::Kind::Tar,
+            format,
+            &mut file,
+            exclusions,
+        )
+        .unwrap();
+        (dir, path, 100)
     }
 
-    #[cfg(feature = "mkv")]
     fn honest(range: &Range<u64>) -> Vec<HashRange> {
         vec![HashRange::new(range.start, range.end - range.start)]
     }
@@ -921,7 +825,6 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    #[cfg(feature = "mkv")]
     fn assert_bad_exclusion(path: &Path) {
         let result = verify(path).unwrap().unwrap();
         assert!(!result.intact);
@@ -953,9 +856,8 @@ mod tests {
         assert_eq!(find_occurrences(&mut &b"abc"[..], b"b", 2, 1).unwrap(), [1]);
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
-    fn mkv_manifest_range_holds_the_manifest() {
+    fn archive_manifest_range_holds_the_manifest() {
         let (_dir, path, _) = signed_with(honest);
         let ranges = manifest_ranges(&path).unwrap().unwrap();
         let [range] = ranges.as_slice() else {
@@ -963,7 +865,10 @@ mod tests {
         };
         let bytes = fs::read(&path).unwrap();
         let slice = &bytes[range.start as usize..range.end as usize];
-        assert_eq!(slice, read_store(&path, MKV_MIME).unwrap());
+        assert_eq!(
+            slice,
+            read_store(&path, archive::Kind::Tar.media_type()).unwrap()
+        );
     }
 
     fn empty_zip() -> Vec<u8> {
@@ -1183,23 +1088,20 @@ mod tests {
         assert!(result.report.contains("com.example.capture"));
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
-    fn honest_mkv_verifies_and_detects_media_change() {
-        let (_dir, path, media) = signed_with(honest);
+    fn honest_archive_verifies_and_detects_change() {
+        let (_dir, path, data) = signed_with(honest);
         assert!(verify(&path).unwrap().unwrap().intact);
-        flip(&path, media);
+        flip(&path, data);
         assert!(!verify(&path).unwrap().unwrap().intact);
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
     fn exclusion_covering_all_media_is_rejected() {
         let (_dir, path, _) = signed_with(|range| vec![HashRange::new(0, range.end)]);
         assert_bad_exclusion(&path);
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
     fn exclusion_starting_early_is_rejected() {
         let (_dir, path, _) = signed_with(|range| {
@@ -1211,7 +1113,6 @@ mod tests {
         assert_bad_exclusion(&path);
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
     fn extra_exclusion_range_is_rejected() {
         let (_dir, path, _) = signed_with(|range| {
@@ -1222,9 +1123,8 @@ mod tests {
         assert_bad_exclusion(&path);
     }
 
-    #[cfg(feature = "mkv")]
     #[test]
-    fn manifest_location_other_than_attachment_is_rejected() {
+    fn manifest_location_other_than_frame_is_rejected() {
         let (_dir, path, _) =
             signed_with(|range| vec![HashRange::new(range.start + 1, range.end - range.start - 1)]);
         assert_bad_exclusion(&path);
