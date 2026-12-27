@@ -16,21 +16,14 @@ name = "significant"
 path = "src/main.rs"
 required-features = ["bin"]
 
-[[example]]
-name = "mkv_attach"
-required-features = ["mkv"]
-
 [features]
-default = ["cli", "mkv"]
+default = ["cli"]
 # Internal: enabled by cli and gui to build the significant executable.
 bin = []
 # Command-line interface.
 cli = ["bin", "dep:anyhow", "dep:clap"]
 # Graphical interface (launches when invoked with no arguments).
 gui = ["bin", "dep:eframe", "dep:rfd"]
-# Signing Matroska video. C2PA defines no MKV embedding, so this is specific to
-# significant and other C2PA tools will not read these signatures.
-mkv = []
 
 [dependencies]
 anyhow = { version = "1", optional = true }
