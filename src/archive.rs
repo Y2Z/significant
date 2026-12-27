@@ -1,9 +1,7 @@
-//! Stores a manifest in ZIP and TAR-family archives, using only the standard
-//! library.
+//! Stores a manifest in TAR-family archives, using only the standard library.
 //!
-//! ZIP uses a stored `META-INF/content_credential.c2pa` entry, the location
-//! C2PA defines. TAR flavors append a frame after the archive, which leaves
-//! every original byte in place and needs no recompression:
+//! Each flavor appends a frame after the archive, which leaves every original
+//! byte in place and needs no recompression:
 //!
 //! - `.tar`: an ordinary entry after the end-of-archive blocks
 //! - `.tar.gz`: a gzip member holding one stored block
@@ -17,20 +15,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
-pub const ZIP_MANIFEST_PATH: &str = "META-INF/content_credential.c2pa";
 const FRAME_NAME: &str = "significant.c2pa";
 const MAX_PAYLOAD: usize = 0xFFFF;
 const MAX_TRAILER_PAYLOAD: usize = 1024 * 1024;
-const MAX_PAYLOAD_READ: u64 = 64 * 1024 * 1024;
-const MAX_CENTRAL_DIRECTORY: u64 = 256 * 1024 * 1024;
 const BLOCK: usize = 512;
-
-const EOCD_SIGNATURE: &[u8] = b"PK\x05\x06";
-const EOCD_LEN: usize = 22;
-const CENTRAL_SIGNATURE: &[u8] = b"PK\x01\x02";
-const CENTRAL_LEN: usize = 46;
-const LOCAL_SIGNATURE: &[u8] = b"PK\x03\x04";
-const LOCAL_LEN: usize = 30;
 
 const GZIP_MAGIC: &[u8] = b"\x1F\x8B";
 const XZ_MAGIC: &[u8] = b"\xFD7zXZ\0";
@@ -40,7 +28,6 @@ const ZSTD_TAG: &[u8] = b"SIGNIFIC";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Zip,
     Tar,
     TarGz,
     TarXz,
@@ -58,7 +45,6 @@ impl Kind {
             (".tar.zst", Kind::TarZst),
             (".tzst", Kind::TarZst),
             (".tar", Kind::Tar),
-            (".zip", Kind::Zip),
         ];
         let name = name.to_ascii_lowercase();
         SUFFIXES
@@ -69,7 +55,6 @@ impl Kind {
 
     pub fn media_type(self) -> &'static str {
         match self {
-            Self::Zip => "application/zip",
             Self::Tar => "application/x-tar",
             Self::TarGz => "application/gzip",
             Self::TarXz => "application/x-xz",
@@ -79,7 +64,7 @@ impl Kind {
 
     fn magic(self) -> &'static [u8] {
         match self {
-            Self::Zip | Self::Tar => b"",
+            Self::Tar => b"",
             Self::TarGz => GZIP_MAGIC,
             Self::TarXz => XZ_MAGIC,
             Self::TarZst => ZSTD_MAGIC,
@@ -134,7 +119,6 @@ pub struct Embedded {
 
 fn max_payload(kind: Kind) -> usize {
     match kind {
-        Kind::Zip => MAX_PAYLOAD_READ as usize,
         Kind::Tar | Kind::TarZst => MAX_TRAILER_PAYLOAD,
         Kind::TarGz => MAX_PAYLOAD,
         Kind::TarXz => MAX_PAYLOAD + 1,
@@ -150,14 +134,11 @@ pub fn embed_placeholder<F: Read + Write + Seek>(
     if placeholder.len() > max_payload(kind) {
         return Err(ArchiveError::TooLarge(placeholder.len()));
     }
-    if find(kind, f)?.is_some() {
+    if trailer_find(kind, f)?.is_some() {
         return Err(ArchiveError::AlreadyPresent);
     }
     check_magic(kind, f)?;
-    match kind {
-        Kind::Zip => zip_embed(f, placeholder),
-        _ => trailer_embed(kind, f, placeholder),
-    }
+    trailer_embed(kind, f, placeholder)
 }
 
 /// Overwrites the placeholder with a final manifest of the same size.
@@ -169,66 +150,32 @@ pub fn write_payload<F: Write + Seek>(f: &mut F, at: &Embedded, payload: &[u8]) 
             got: payload.len() as u64,
         });
     }
-    if at.kind == Kind::Zip {
-        f.seek(SeekFrom::Start(at.payload.start))?;
-        f.write_all(payload)?;
-        let crc = crc32(payload).to_le_bytes();
-        for field in [&at.exclusions[0], &at.exclusions[2]] {
-            f.seek(SeekFrom::Start(field.start))?;
-            f.write_all(&crc)?;
-        }
-    } else {
-        f.seek(SeekFrom::Start(at.exclusions[0].start))?;
-        f.write_all(&frame(at.kind, payload))?;
-    }
+    f.seek(SeekFrom::Start(at.exclusions[0].start))?;
+    f.write_all(&frame(at.kind, payload))?;
     f.flush()?;
     Ok(())
 }
 
 /// Returns the stored manifest and its location, if present.
 pub fn read_payload<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<Option<(Vec<u8>, Embedded)>> {
-    let Some(at) = find(kind, r)? else {
+    let Some(at) = trailer_find(kind, r)? else {
         return Ok(None);
     };
     let len = at.payload.end - at.payload.start;
-    if len > MAX_PAYLOAD_READ {
-        return Err(ArchiveError::Unsupported("manifest entry is too large"));
-    }
     r.seek(SeekFrom::Start(at.payload.start))?;
     let mut payload = vec![0; len as usize];
     r.read_exact(&mut payload)?;
-    if kind == Kind::Zip {
-        let expected = crc32(&payload).to_le_bytes();
-        for field in [&at.exclusions[0], &at.exclusions[2]] {
-            let mut stored = [0u8; 4];
-            r.seek(SeekFrom::Start(field.start))?;
-            r.read_exact(&mut stored)?;
-            if stored != expected {
-                return Err(ArchiveError::Malformed("manifest CRC mismatch"));
-            }
-        }
-    }
     Ok(Some((payload, at)))
 }
 
 /// Removes the manifest. Returns `false` if there is none.
 pub fn remove(kind: Kind, f: &mut File) -> Result<bool> {
-    let Some(at) = find(kind, f)? else {
+    let Some(at) = trailer_find(kind, f)? else {
         return Ok(false);
     };
-    match kind {
-        Kind::Zip => zip_remove(f)?,
-        _ => f.set_len(at.exclusions[0].start)?,
-    }
+    f.set_len(at.exclusions[0].start)?;
     f.flush()?;
     Ok(true)
-}
-
-fn find<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<Option<Embedded>> {
-    match kind {
-        Kind::Zip => zip_find(r),
-        _ => trailer_find(kind, r),
-    }
 }
 
 fn check_magic<R: Read + Seek>(kind: Kind, r: &mut R) -> Result<()> {
@@ -349,7 +296,6 @@ fn frame_marker(kind: Kind) -> Vec<u8> {
             head
         }
         Kind::TarZst => ZSTD_SKIPPABLE.to_le_bytes().to_vec(),
-        Kind::Zip => unreachable!("ZIP has no frame"),
     }
 }
 
@@ -375,7 +321,6 @@ fn frame_payload_len(kind: Kind, frame: &[u8]) -> Option<usize> {
             let size = u32::from_le_bytes(frame.get(4..8)?.try_into().ok()?) as usize;
             size.checked_sub(ZSTD_TAG.len())
         }
-        Kind::Zip => None,
     }
 }
 
@@ -385,7 +330,6 @@ fn payload_offset(kind: Kind) -> usize {
         Kind::TarGz => 10 + FRAME_NAME.len() + 1 + 5,
         Kind::TarXz => 12 + 12 + 3,
         Kind::TarZst => 8 + ZSTD_TAG.len(),
-        Kind::Zip => unreachable!("ZIP has no frame"),
     }
 }
 
@@ -405,7 +349,6 @@ fn frame_len(kind: Kind, payload_len: usize) -> usize {
             12 + block + index + 12
         }
         Kind::TarZst => payload_offset(kind) + payload_len,
-        Kind::Zip => unreachable!("ZIP has no frame"),
     }
 }
 
@@ -423,7 +366,6 @@ fn frame(kind: Kind, payload: &[u8]) -> Vec<u8> {
             out.extend_from_slice(payload);
             out
         }
-        Kind::Zip => unreachable!("ZIP has no frame"),
     }
 }
 
@@ -522,325 +464,7 @@ fn vli_len(mut value: u64) -> usize {
     len
 }
 
-// ZIP
-
-struct Eocd {
-    offset: u64,
-    entries: u16,
-    directory: Range<u64>,
-}
-
-fn zip_eocd<R: Read + Seek>(r: &mut R) -> Result<Eocd> {
-    let file_len = r.seek(SeekFrom::End(0))?;
-    let window = (EOCD_LEN as u64 + 0xFFFF).min(file_len);
-    r.seek(SeekFrom::Start(file_len - window))?;
-    let mut tail = vec![0; window as usize];
-    r.read_exact(&mut tail)?;
-
-    let found = (0..tail.len().saturating_sub(EOCD_LEN - 1))
-        .rev()
-        .find(|at| {
-            tail[*at..].starts_with(EOCD_SIGNATURE)
-                && *at + EOCD_LEN + u16_at(&tail, *at + 20) as usize == tail.len()
-        });
-    let at = found.ok_or(ArchiveError::Malformed("no end of central directory"))?;
-    if u16_at(&tail, at + 4) != 0 || u16_at(&tail, at + 6) != 0 {
-        return Err(ArchiveError::Unsupported("multi-disk ZIP"));
-    }
-    let entries = u16_at(&tail, at + 10);
-    let size = u32_at(&tail, at + 12);
-    let start = u32_at(&tail, at + 16);
-    if u16_at(&tail, at + 8) != entries {
-        return Err(ArchiveError::Unsupported("multi-disk ZIP"));
-    }
-    if entries == 0xFFFF || size == u32::MAX || start == u32::MAX {
-        return Err(ArchiveError::Unsupported("ZIP64"));
-    }
-    let offset = file_len - window + at as u64;
-    let directory = u64::from(start)..u64::from(start) + u64::from(size);
-    if directory.end != offset {
-        return Err(ArchiveError::Unsupported(
-            "central directory does not end at its end record",
-        ));
-    }
-    Ok(Eocd {
-        offset,
-        entries,
-        directory,
-    })
-}
-
-fn read_range<R: Read + Seek>(r: &mut R, range: &Range<u64>) -> Result<Vec<u8>> {
-    let len = range.end - range.start;
-    if len > MAX_CENTRAL_DIRECTORY {
-        return Err(ArchiveError::Unsupported("central directory is too large"));
-    }
-    r.seek(SeekFrom::Start(range.start))?;
-    let mut bytes = vec![0; len as usize];
-    r.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
-struct Central {
-    offset: usize,
-    len: usize,
-    name: Vec<u8>,
-    flags: u16,
-    method: u16,
-    crc: u32,
-    crc_field: usize,
-    compressed_size: u32,
-    size: u32,
-    local: u64,
-}
-
-fn zip_entries(directory: &[u8], expected: u16) -> Result<Vec<Central>> {
-    let mut entries = Vec::with_capacity(usize::from(expected));
-    let mut at = 0;
-    while at < directory.len() {
-        let header = directory
-            .get(at..at + CENTRAL_LEN)
-            .filter(|header| header.starts_with(CENTRAL_SIGNATURE))
-            .ok_or(ArchiveError::Malformed("bad central directory entry"))?;
-        let name_len = u16_at(header, 28) as usize;
-        let len =
-            CENTRAL_LEN + name_len + u16_at(header, 30) as usize + u16_at(header, 32) as usize;
-        let name = directory
-            .get(at + CENTRAL_LEN..at + CENTRAL_LEN + name_len)
-            .ok_or(ArchiveError::Malformed("central directory is truncated"))?;
-        if at + len > directory.len() {
-            return Err(ArchiveError::Malformed("central directory is truncated"));
-        }
-        entries.push(Central {
-            offset: at,
-            len,
-            name: name.to_vec(),
-            flags: u16_at(header, 8),
-            method: u16_at(header, 10),
-            crc: u32_at(header, 16),
-            crc_field: at + 16,
-            compressed_size: u32_at(header, 20),
-            size: u32_at(header, 24),
-            local: u64::from(u32_at(header, 42)),
-        });
-        at += len;
-    }
-    if entries.len() != usize::from(expected) {
-        return Err(ArchiveError::Malformed("entry count does not match"));
-    }
-    Ok(entries)
-}
-
-fn zip_find<R: Read + Seek>(r: &mut R) -> Result<Option<Embedded>> {
-    let eocd = zip_eocd(r)?;
-    let directory = read_range(r, &eocd.directory)?;
-    let entries = zip_entries(&directory, eocd.entries)?;
-    let name = ZIP_MANIFEST_PATH.as_bytes();
-    let mut matches = entries.iter().filter(|entry| entry.name == name);
-    let Some(entry) = matches.next() else {
-        return Ok(None);
-    };
-    if matches.next().is_some() {
-        return Err(ArchiveError::Unsupported("more than one manifest entry"));
-    }
-    if entry.method != 0 {
-        return Err(ArchiveError::Unsupported("manifest entry is compressed"));
-    }
-    if entry.flags & 0x0008 != 0 {
-        return Err(ArchiveError::Unsupported(
-            "manifest entry uses a data descriptor",
-        ));
-    }
-    if entry.compressed_size != entry.size {
-        return Err(ArchiveError::Malformed("manifest entry sizes disagree"));
-    }
-    if u64::from(entry.size) > MAX_PAYLOAD_READ {
-        return Err(ArchiveError::Unsupported("manifest entry is too large"));
-    }
-
-    let local = read_range(r, &(entry.local..entry.local + LOCAL_LEN as u64))
-        .map_err(|_| ArchiveError::Malformed("bad local header"))?;
-    if !local.starts_with(LOCAL_SIGNATURE) {
-        return Err(ArchiveError::Malformed("bad local header"));
-    }
-    if u16_at(&local, 6) & 0x0008 != 0 {
-        return Err(ArchiveError::Unsupported(
-            "manifest entry uses a data descriptor",
-        ));
-    }
-    if u16_at(&local, 8) != 0 {
-        return Err(ArchiveError::Unsupported("manifest entry is compressed"));
-    }
-    if u32_at(&local, 14) != entry.crc {
-        return Err(ArchiveError::Malformed("manifest CRC mismatch"));
-    }
-    if u32_at(&local, 18) != entry.size || u32_at(&local, 22) != entry.size {
-        return Err(ArchiveError::Malformed("manifest entry sizes disagree"));
-    }
-    let local_name_len = u16_at(&local, 26);
-    if usize::from(local_name_len) != name.len() {
-        return Err(ArchiveError::Malformed("local header name does not match"));
-    }
-    let name_start = entry.local + LOCAL_LEN as u64;
-    let local_name = read_range(r, &(name_start..name_start + u64::from(local_name_len)))
-        .map_err(|_| ArchiveError::Malformed("bad local header"))?;
-    if local_name != name {
-        return Err(ArchiveError::Malformed("local header name does not match"));
-    }
-
-    let start = name_start + u64::from(local_name_len) + u64::from(u16_at(&local, 28));
-    let payload = start..start + u64::from(entry.size);
-    if payload.end > eocd.directory.start {
-        return Err(ArchiveError::Malformed(
-            "manifest entry overlaps the directory",
-        ));
-    }
-    let local_crc = entry.local + 14;
-    let central_crc = eocd.directory.start + entry.crc_field as u64;
-    Ok(Some(Embedded {
-        payload: payload.clone(),
-        exclusions: vec![
-            local_crc..local_crc + 4,
-            payload,
-            central_crc..central_crc + 4,
-        ],
-        kind: Kind::Zip,
-    }))
-}
-
-fn zip_embed<F: Read + Write + Seek>(f: &mut F, placeholder: &[u8]) -> Result<Embedded> {
-    let eocd = zip_eocd(f)?;
-    let directory = read_range(f, &eocd.directory)?;
-    zip_entries(&directory, eocd.entries)?;
-    let file_len = f.seek(SeekFrom::End(0))?;
-    let end = read_range(f, &(eocd.offset..file_len))?;
-    if eocd.entries >= 0xFFFE {
-        return Err(ArchiveError::Unsupported("ZIP has too many entries"));
-    }
-
-    let name = ZIP_MANIFEST_PATH.as_bytes();
-    let crc = crc32(placeholder);
-    let size = placeholder.len() as u32;
-    let local_offset = eocd.directory.start;
-    if local_offset >= u64::from(u32::MAX) {
-        return Err(ArchiveError::Unsupported("ZIP64"));
-    }
-    let local_u32 = local_offset as u32;
-
-    let mut fields = Vec::new();
-    fields.extend_from_slice(&10u16.to_le_bytes());
-    fields.extend_from_slice(&[0; 4]);
-    fields.extend_from_slice(&0u16.to_le_bytes());
-    fields.extend_from_slice(&0x0021u16.to_le_bytes());
-    fields.extend_from_slice(&crc.to_le_bytes());
-    fields.extend_from_slice(&size.to_le_bytes());
-    fields.extend_from_slice(&size.to_le_bytes());
-    fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    fields.extend_from_slice(&0u16.to_le_bytes());
-
-    let mut local = LOCAL_SIGNATURE.to_vec();
-    local.extend_from_slice(&fields);
-    local.extend_from_slice(name);
-
-    let mut central = CENTRAL_SIGNATURE.to_vec();
-    central.extend_from_slice(&10u16.to_le_bytes());
-    central.extend_from_slice(&fields);
-    central.extend_from_slice(&[0; 10]);
-    central.extend_from_slice(&local_u32.to_le_bytes());
-    central.extend_from_slice(name);
-
-    let directory_start = local_offset + (local.len() + placeholder.len()) as u64;
-    if directory_start >= u64::from(u32::MAX) {
-        return Err(ArchiveError::Unsupported("ZIP64"));
-    }
-    let directory_u32 = directory_start as u32;
-    let directory_len = directory.len() + central.len();
-    if (directory_len as u64) >= u64::from(u32::MAX) {
-        return Err(ArchiveError::Unsupported("ZIP64"));
-    }
-
-    f.seek(SeekFrom::Start(local_offset))?;
-    f.write_all(&local)?;
-    f.write_all(placeholder)?;
-    f.write_all(&directory)?;
-    f.write_all(&central)?;
-
-    let mut updated = end;
-    let entries = (eocd.entries + 1).to_le_bytes();
-    updated[8..10].copy_from_slice(&entries);
-    updated[10..12].copy_from_slice(&entries);
-    updated[12..16].copy_from_slice(&(directory_len as u32).to_le_bytes());
-    updated[16..20].copy_from_slice(&directory_u32.to_le_bytes());
-    f.write_all(&updated)?;
-    f.flush()?;
-
-    let payload = local_offset + local.len() as u64;
-    let central_crc = directory_start + directory.len() as u64 + 16;
-    Ok(Embedded {
-        payload: payload..payload + u64::from(size),
-        exclusions: vec![
-            local_offset + 14..local_offset + 18,
-            payload..payload + u64::from(size),
-            central_crc..central_crc + 4,
-        ],
-        kind: Kind::Zip,
-    })
-}
-
-fn zip_remove(f: &mut File) -> Result<()> {
-    let eocd = zip_eocd(f)?;
-    let directory = read_range(f, &eocd.directory)?;
-    let entries = zip_entries(&directory, eocd.entries)?;
-    let entry = entries
-        .last()
-        .filter(|entry| entry.name == ZIP_MANIFEST_PATH.as_bytes())
-        .ok_or(ArchiveError::Unsupported(
-            "manifest is not the last central entry",
-        ))?;
-    if entry.offset + entry.len != directory.len() {
-        return Err(ArchiveError::Malformed("central directory is truncated"));
-    }
-    let local = read_range(f, &(entry.local..entry.local + LOCAL_LEN as u64))
-        .map_err(|_| ArchiveError::Malformed("bad local header"))?;
-    if !local.starts_with(LOCAL_SIGNATURE) {
-        return Err(ArchiveError::Malformed("bad local header"));
-    }
-    let data_end = entry.local
-        + LOCAL_LEN as u64
-        + u64::from(u16_at(&local, 26))
-        + u64::from(u16_at(&local, 28))
-        + u64::from(entry.size);
-    if data_end != eocd.directory.start {
-        return Err(ArchiveError::Unsupported(
-            "manifest is not the last stored entry",
-        ));
-    }
-
-    let kept = &directory[..entry.offset];
-    let file_len = f.seek(SeekFrom::End(0))?;
-    let mut end = read_range(f, &(eocd.offset..file_len))?;
-    let entries_left = (eocd.entries - 1).to_le_bytes();
-    end[8..10].copy_from_slice(&entries_left);
-    end[10..12].copy_from_slice(&entries_left);
-    end[12..16].copy_from_slice(&(kept.len() as u32).to_le_bytes());
-    end[16..20].copy_from_slice(&(entry.local as u32).to_le_bytes());
-
-    f.seek(SeekFrom::Start(entry.local))?;
-    f.write_all(kept)?;
-    f.write_all(&end)?;
-    f.set_len(entry.local + (kept.len() + end.len()) as u64)?;
-    Ok(())
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in bytes {
         crc ^= u32::from(*byte);
@@ -864,11 +488,6 @@ mod tests {
 
     fn sample(kind: Kind) -> Vec<u8> {
         match kind {
-            Kind::Zip => {
-                let mut eocd = EOCD_SIGNATURE.to_vec();
-                eocd.resize(EOCD_LEN, 0);
-                eocd
-            }
             Kind::Tar => vec![0; 2048],
             _ => {
                 let mut bytes = kind.magic().to_vec();
@@ -895,12 +514,13 @@ mod tests {
         assert_eq!(Kind::from_name("A.TAR.GZ").unwrap().0, Kind::TarGz);
         assert_eq!(Kind::from_name("a.tzst").unwrap().0, Kind::TarZst);
         assert_eq!(Kind::from_name("a.tar").unwrap().0, Kind::Tar);
+        assert!(Kind::from_name("a.zip").is_none());
         assert!(Kind::from_name("a.gz").is_none());
     }
 
     #[test]
     fn every_kind_round_trips_exactly() {
-        for (index, kind) in FRAMED.into_iter().chain([Kind::Zip]).enumerate() {
+        for (index, kind) in FRAMED.into_iter().enumerate() {
             let original = sample(kind);
             let (path, mut file) = temp(&original, &format!("round{index}"));
             let at = embed_placeholder(kind, &mut file, &[0; 900]).unwrap();
@@ -917,7 +537,7 @@ mod tests {
 
     #[test]
     fn exclusions_stay_inside_the_file_and_in_order() {
-        for kind in FRAMED.into_iter().chain([Kind::Zip]) {
+        for kind in FRAMED {
             let mut c = Cursor::new(sample(kind));
             let at = embed_placeholder(kind, &mut c, &[1; 64]).unwrap();
             let len = c.get_ref().len() as u64;
@@ -932,7 +552,7 @@ mod tests {
 
     #[test]
     fn second_embed_is_rejected() {
-        for kind in FRAMED.into_iter().chain([Kind::Zip]) {
+        for kind in FRAMED {
             let mut c = Cursor::new(sample(kind));
             embed_placeholder(kind, &mut c, b"one").unwrap();
             let error = embed_placeholder(kind, &mut c, b"two").unwrap_err();
@@ -964,74 +584,6 @@ mod tests {
             c.get_mut()[last] ^= 0xFF;
             assert!(read_payload(kind, &mut c).unwrap().is_none(), "{kind:?}");
         }
-    }
-
-    #[test]
-    fn hostile_zip_inputs_return_errors() {
-        let good = {
-            let mut c = Cursor::new(sample(Kind::Zip));
-            embed_placeholder(Kind::Zip, &mut c, &[3; 64]).unwrap();
-            c.into_inner()
-        };
-        for len in 0..good.len() {
-            let _ = read_payload(Kind::Zip, &mut Cursor::new(good[..len].to_vec()));
-        }
-        for at in 0..good.len() {
-            let mut bad = good.clone();
-            bad[at] ^= 0xFF;
-            let _ = read_payload(Kind::Zip, &mut Cursor::new(bad));
-        }
-    }
-
-    #[test]
-    fn zip_crc_tampering_is_rejected() {
-        let mut c = Cursor::new(sample(Kind::Zip));
-        let at = embed_placeholder(Kind::Zip, &mut c, &[3; 64]).unwrap();
-        let good = c.into_inner();
-        let local_crc = at.exclusions[0].start as usize;
-        let central_crc = at.exclusions[2].start as usize;
-
-        for offsets in [
-            vec![local_crc],
-            vec![central_crc],
-            vec![local_crc, central_crc],
-        ] {
-            let mut bad = good.clone();
-            for off in offsets {
-                bad[off] ^= 0xFF;
-            }
-            assert!(matches!(
-                read_payload(Kind::Zip, &mut Cursor::new(bad)),
-                Err(ArchiveError::Malformed(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn zip_remove_handles_local_extra_fields() {
-        let mut c = Cursor::new(sample(Kind::Zip));
-        let at = embed_placeholder(Kind::Zip, &mut c, &[5; 32]).unwrap();
-        let bytes = c.into_inner();
-        let extra = b"EXTR";
-        let name_end = LOCAL_LEN + ZIP_MANIFEST_PATH.len();
-        let mut with_extra = Vec::new();
-        with_extra.extend_from_slice(&bytes[..28]);
-        with_extra.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-        with_extra.extend_from_slice(&bytes[LOCAL_LEN..name_end]);
-        with_extra.extend_from_slice(extra);
-        with_extra.extend_from_slice(&bytes[name_end..]);
-        let eocd_start = with_extra.len() - EOCD_LEN;
-        let old_dir_start = u32_at(&with_extra, eocd_start + 16);
-        with_extra[eocd_start + 16..eocd_start + 20]
-            .copy_from_slice(&(old_dir_start + extra.len() as u32).to_le_bytes());
-
-        assert!(at.payload.end > at.payload.start);
-        let (path, mut file) = temp(&with_extra, "zip-extra");
-        assert!(read_payload(Kind::Zip, &mut file).unwrap().is_some());
-        assert!(remove(Kind::Zip, &mut file).unwrap());
-        drop(file);
-        assert_eq!(std::fs::read(&path).unwrap(), sample(Kind::Zip));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # significant
 
-Sign if I can't. Sign and verify media files in place, with no sidecar files.
+Sign if I can't. Sign and verify files in place, with no sidecar files.
 
     significant sign video.mp4
     significant verify video.mp4
@@ -22,6 +22,8 @@ C2PA's standard embedding through the `c2pa` crate:
 - Images: PNG, JPEG, HEIC, HEIF, AVIF, WebP, GIF, TIFF, DNG, JPEG XL, SVG
 - Video: MP4, M4V, MOV, AVI
 - Audio: MP3, M4A, WAV, FLAC
+- Documents: PDF, EPUB, DOCX, XLSX, PPTX, DOCM, XLSM, PPTM, ODT, ODS, ODP, ODG, OTT, OTS, OTP, OTG, OXPS
+- Archives: ZIP
 
 Sony ARW and Nikon NEF files can only be verified. `c2pa` does not write them, so
 `sign`, `unsign` and `restore` refuse them. Verification of these files is untested.
@@ -82,16 +84,15 @@ Trust is about who signed. Whether the content is intact is checked separately.
 
 ## Archives
 
-`significant` also signs ZIP, TAR, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`
-and `.tzst` files. Nothing is unpacked or recompressed.
+ZIP uses C2PA's standard collection-hash embedding through the `c2pa` crate, storing
+the manifest as a `META-INF/content_credential.c2pa` entry (the same mechanism used
+for EPUB, Office Open XML, OpenDocument, and OpenXPS). Other C2PA tools validate it.
 
-ZIP stores the manifest as a `META-INF/content_credential.c2pa` entry, the location
-C2PA defines, so it extracts as a normal file. It does not yet use C2PA's collection
-hash for ZIP, so other C2PA tools may not validate it.
-
-TAR flavors append a small frame after the archive, and `tar` stops before it. This
-format is specific to `significant`. Decompressing a `.tar.gz` or `.tar.xz` on its own
-keeps the manifest bytes after the end of the TAR data.
+`significant` also signs TAR, `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`
+and `.tzst` files without unpacking or recompressing them. TAR flavors append a
+small frame after the archive, and `tar` stops before it. This format is specific
+to `significant`. Decompressing a `.tar.gz` or `.tar.xz` on its own keeps the
+manifest bytes after the end of the TAR data.
 
 Changing, re-zipping or recompressing an archive breaks the signature, even if the
 files inside are identical. `.tar.bz2` is not supported yet.
@@ -103,7 +104,7 @@ files inside are identical. `.tar.bz2` is not supported yet.
 bytes to get a value that ignores the manifest.
 
 That value is not the hash of the original file, because container bytes around
-the manifest (including ZIP CRCs and archive framing) remain. The ranges are
+the manifest (including archive framing) remain. The ranges are
 also read from the file, so verify it before relying on them. C2PA itself may
 exclude more bytes than these, and MP4 uses its own hashing scheme, so other
 validators should follow the signed manifest.
@@ -122,9 +123,9 @@ Early prototype.
 - Certificate revocation is not checked, and embedded RFC 3161 timestamps are not
   verified against a separate TSA trust list.
 - Changing the file breaks the signature. Re-encoding does this.
-- `unsign` keeps the media, but MP3, FLAC, TIFF-based and SVG files may not return
-  byte for byte.
-- `restore` does not work on TIFF or DNG, because signing rearranges those files.
+- `unsign` keeps the content, but MP3, FLAC, TIFF-based, SVG, PDF, and ZIP-based files
+  may not return byte for byte.
+- `restore` does not work on TIFF, DNG, or PDF, because signing rearranges those files.
   It refuses safely, so keep a signed copy if you need one.
 - JPEG XL files must use the container format. Bare codestreams are refused.
 - `ranges` reports an error for GIF, SVG, and JPEGs whose manifest exceeds one APP11 segment (~64 KiB), which do not keep a manifest in one block.

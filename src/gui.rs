@@ -724,7 +724,7 @@ impl SignificantApp {
                     let prompt = if hovering {
                         "Release to verify dropped files"
                     } else {
-                        "Drop media files or archives here"
+                        "Drop media, documents, or archives here"
                     };
                     ui.heading(prompt);
                     ui.add_space(8.0);
