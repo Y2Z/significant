@@ -21,6 +21,8 @@ pub use keys::{DeviceKey, FileKey};
 pub use trust::{Added, Removed, Trust};
 
 const RAW_STORE_MIME: &str = "application/c2pa";
+const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
 /// Default C2PA digital source type used when capture provenance is unknown.
 pub const DIGITAL_SOURCE_UNKNOWN: &str = "http://c2pa.org/digitalsourcetype/unknown";
@@ -343,7 +345,7 @@ fn exclusions_are_exactly(detailed: &Value, expected: &[Range<u64>]) -> bool {
 /// Joining these ranges yields the raw manifest bytes. A hasher that skips
 /// them ignores the manifest payload, though the result is not the hash of
 /// the original unsigned file: container bytes around the manifest (including
-/// ZIP CRCs and archive framing) remain, and signing may adjust container fields.
+/// archive framing) remain, and signing may adjust container fields.
 ///
 /// The ranges come from the file and are not themselves proof of anything.
 /// Run [`verify`] before relying on them.
@@ -743,6 +745,24 @@ fn media_type(path: &Path) -> Result<&'static str> {
         Some("nef") => Ok("image/x-nikon-nef"),
         Some("jxl") => Ok("image/jxl"),
         Some("svg") => Ok("image/svg+xml"),
+        Some("pdf") => Ok("application/pdf"),
+        Some("zip") => Ok("application/zip"),
+        Some("epub") => Ok("application/epub+zip"),
+        Some("docx") => Ok(DOCX_MIME),
+        Some("xlsx") => Ok("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        Some("pptx") => Ok(PPTX_MIME),
+        Some("docm") => Ok("application/vnd.ms-word.document.macroenabled.12"),
+        Some("xlsm") => Ok("application/vnd.ms-excel.sheet.macroenabled.12"),
+        Some("pptm") => Ok("application/vnd.ms-powerpoint.presentation.macroenabled.12"),
+        Some("odt") => Ok("application/vnd.oasis.opendocument.text"),
+        Some("ods") => Ok("application/vnd.oasis.opendocument.spreadsheet"),
+        Some("odp") => Ok("application/vnd.oasis.opendocument.presentation"),
+        Some("odg") => Ok("application/vnd.oasis.opendocument.graphics"),
+        Some("ott") => Ok("application/vnd.oasis.opendocument.text-template"),
+        Some("ots") => Ok("application/vnd.oasis.opendocument.spreadsheet-template"),
+        Some("otp") => Ok("application/vnd.oasis.opendocument.presentation-template"),
+        Some("otg") => Ok("application/vnd.oasis.opendocument.graphics-template"),
+        Some("oxps") => Ok("application/oxps"),
         _ => Err(Error::UnsupportedFormat(path.to_path_buf())),
     }
 }
@@ -871,13 +891,89 @@ mod tests {
         );
     }
 
-    fn empty_zip() -> Vec<u8> {
-        let mut eocd = b"PK\x05\x06".to_vec();
-        eocd.resize(22, 0);
-        eocd
+    fn sample_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let name = name.as_bytes();
+            let crc = archive::crc32(data);
+            let len = data.len() as u32;
+            let name_len = name.len() as u16;
+            let offset = out.len() as u32;
+
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&[0; 8]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&[0; 8]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&[0; 12]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_len = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
     }
 
-    fn signed_archive(name: &str, contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    fn sample_pdf() -> Vec<u8> {
+        let mut stream = Vec::new();
+        for i in 0..200 {
+            writeln!(stream, "% document-payload-marker {i:04}").unwrap();
+        }
+        let mut obj4 = Vec::new();
+        writeln!(obj4, "4 0 obj\n<< /Length {} >>\nstream", stream.len()).unwrap();
+        obj4.extend_from_slice(&stream);
+        obj4.extend_from_slice(b"\nendstream\nendobj\n");
+        let objects: [&[u8]; 4] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+            &obj4,
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj);
+        }
+        let xref = out.len();
+        let count = objects.len() + 1;
+        writeln!(out, "xref\n0 {count}\n0000000000 65535 f ").unwrap();
+        for offset in offsets {
+            writeln!(out, "{offset:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            out,
+            "trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+        )
+        .unwrap();
+        out
+    }
+
+    fn signed_file(name: &str, contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let keys = dir.path().join("keys");
         keys::generate(&keys, false).unwrap();
@@ -892,13 +988,9 @@ mod tests {
     fn archives_verify_and_unsign_exactly() {
         let mut gz = b"\x1F\x8B".to_vec();
         gz.extend_from_slice(&[7; 900]);
-        let cases: [(&str, Vec<u8>); 3] = [
-            ("a.zip", empty_zip()),
-            ("a.tar", vec![0; 2048]),
-            ("a.tar.gz", gz),
-        ];
+        let cases: [(&str, Vec<u8>); 2] = [("a.tar", vec![0; 2048]), ("a.tar.gz", gz)];
         for (name, original) in cases {
-            let (_dir, path) = signed_archive(name, &original);
+            let (_dir, path) = signed_file(name, &original);
             let result = verify(&path).unwrap().unwrap();
             assert!(result.intact, "{name}: {:?}", result.problems);
             let sidecar = sidecar_path(&path);
@@ -910,10 +1002,92 @@ mod tests {
     }
 
     #[test]
+    fn zip_and_documents_sign_verify_and_unsign() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="xml" ContentType="application/xml"/>
+</Types>"#;
+        let payload = b"document-payload-marker ".repeat(80);
+        let cases: [(&str, Vec<u8>, bool); 6] = [
+            ("a.zip", sample_zip(&[("hello.txt", &payload)]), true),
+            (
+                "a.epub",
+                sample_zip(&[
+                    ("mimetype", b"application/epub+zip"),
+                    ("OEBPS/content.xhtml", &payload),
+                ]),
+                true,
+            ),
+            (
+                "a.docx",
+                sample_zip(&[
+                    ("[Content_Types].xml", content_types),
+                    ("word/document.xml", &payload),
+                ]),
+                true,
+            ),
+            (
+                "a.odt",
+                sample_zip(&[
+                    ("mimetype", b"application/vnd.oasis.opendocument.text"),
+                    ("content.xml", &payload),
+                ]),
+                true,
+            ),
+            (
+                "a.oxps",
+                sample_zip(&[
+                    ("[Content_Types].xml", content_types),
+                    ("Documents/1/Pages/1.fpage", &payload),
+                ]),
+                true,
+            ),
+            ("a.pdf", sample_pdf(), false),
+        ];
+
+        for (name, original, expect_restore) in cases {
+            let (_dir, path) = signed_file(name, &original);
+            let result = verify(&path).unwrap().unwrap();
+            assert!(result.intact, "{name}: {:?}", result.problems);
+
+            let ranges = manifest_ranges(&path).unwrap().unwrap();
+            let [range] = ranges.as_slice() else {
+                panic!("{name}: expected one range, got {ranges:?}");
+            };
+            let signed_bytes = fs::read(&path).unwrap();
+            let store = read_store(&path, media_type(&path).unwrap()).unwrap();
+            assert_eq!(
+                &signed_bytes[range.start as usize..range.end as usize],
+                store.as_slice(),
+                "{name}"
+            );
+
+            let tampered = path.with_file_name(format!("tampered-{name}"));
+            let mut bad = signed_bytes.clone();
+            let needle = b"document-payload-marker";
+            let pos = bad
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("payload marker present");
+            bad[pos] ^= 0xFF;
+            fs::write(&tampered, bad).unwrap();
+            assert!(!verify(&tampered).unwrap().unwrap().intact, "{name}");
+
+            let sidecar = sidecar_path(&path);
+            assert!(unsign(&path, Some(&sidecar), false).unwrap(), "{name}");
+            assert!(verify(&path).unwrap().is_none(), "{name}");
+            if expect_restore {
+                restore(&path, &sidecar).unwrap();
+                assert!(verify(&path).unwrap().unwrap().intact, "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn archive_change_outside_the_manifest_fails() {
         let mut gz = b"\x1F\x8B".to_vec();
         gz.extend_from_slice(&[7; 900]);
-        let (_dir, path) = signed_archive("a.tar.gz", &gz);
+        let (_dir, path) = signed_file("a.tar.gz", &gz);
         flip(&path, 100);
         assert!(!verify(&path).unwrap().unwrap().intact);
     }
@@ -1002,6 +1176,16 @@ mod tests {
         assert!(is_writable(Path::new("photo.png")));
         assert!(is_supported(Path::new("bundle.tar.gz")));
         assert!(is_writable(Path::new("bundle.tar.gz")));
+        for ext in [
+            "pdf", "zip", "epub", "docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "odt", "ods",
+            "odp", "odg", "ott", "ots", "otp", "otg", "oxps",
+        ] {
+            let name = format!("doc.{ext}");
+            assert!(is_supported(Path::new(&name)), "{name}");
+            assert!(is_writable(Path::new(&name)), "{name}");
+        }
+        assert!(!is_supported(Path::new("video.mkv")));
+        assert!(!is_writable(Path::new("video.mkv")));
         assert!(!is_supported(Path::new("notes.txt")));
         assert!(!is_writable(Path::new("notes.txt")));
     }

@@ -39,8 +39,8 @@ print(f"      flipped media byte at offset {offset} of {len(signed)}")
 PY
 }
 
-# Signing rearranges TIFF, so a saved manifest cannot be put back.
-restore_limited() { case "$1" in *.tiff|*.dng) return 0 ;; *) return 1 ;; esac; }
+# Signing rearranges TIFF and PDF, so a saved manifest may not restore.
+restore_limited() { case "$1" in *.tiff|*.dng|*.pdf) return 0 ;; *) return 1 ;; esac; }
 
 # GIF and SVG can store a manifest split up or encoded.
 may_fragment() { case "$1" in *.gif|*.svg) return 0 ;; *) return 1 ;; esac; }
@@ -193,16 +193,60 @@ if [ -e a.heic ]; then cp a.heic a.heif; media_files="$media_files a.heif"; fi
 printf '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>\n' > a.svg
 media_files="$media_files a.svg"
 
+python3 - <<'PY'
+import os, zipfile
+
+# Minimal valid PDF with a unique uncompressed content stream for tamper checks.
+stream = b"".join(f"% significant pdf line {i:04d}\n".encode() for i in range(200))
+objs = [
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>\nendobj\n",
+    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+    b"4 0 obj\n<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream\nendobj\n",
+]
+pdf = bytearray(b"%PDF-1.4\n")
+offsets = []
+for obj in objs:
+    offsets.append(len(pdf))
+    pdf += obj
+xref = len(pdf)
+pdf += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+for off in offsets:
+    pdf += f"{off:010d} 00000 n \n".encode()
+pdf += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+open("a.pdf", "wb").write(pdf)
+
+# Minimal ZIP-based document samples (large stored payload second so tamper() lands in it).
+content_types = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    b'<Default Extension="xml" ContentType="application/xml"/>'
+    b'</Types>\n'
+)
+payload = os.urandom(8192)
+docs = {
+    "a.epub": [("mimetype", b"application/epub+zip"), ("OEBPS/content.xhtml", payload)],
+    "a.docx": [("[Content_Types].xml", content_types), ("word/document.xml", payload)],
+    "a.odt": [("mimetype", b"application/vnd.oasis.opendocument.text"), ("content.xml", payload)],
+    "a.oxps": [("[Content_Types].xml", content_types), ("Documents/1/Pages/1.fpage", payload)],
+}
+for name, entries in docs.items():
+    with zipfile.ZipFile(name, "w", compression=zipfile.ZIP_STORED) as zf:
+        for entry_name, data in entries:
+            zf.writestr(entry_name, data)
+PY
+
 mkdir tree tree/sub
 echo hello > tree/a.txt
 head -c 30000 /dev/urandom > tree/b.bin
 echo nested > tree/sub/c.txt
 zip -qr a.zip tree
+media_files="$media_files a.pdf a.zip a.epub a.docx a.odt a.oxps"
 tar cf a.tar tree
 gzip -c a.tar > a.tar.gz
 gzip -c a.tar > a.tgz
 xz -c a.tar > a.tar.xz
-archives="a.zip a.tar a.tar.gz a.tgz a.tar.xz"
+archives="a.tar a.tar.gz a.tgz a.tar.xz"
 if command -v zstd >/dev/null; then
   zstd -q -c a.tar > a.tar.zst
   archives="$archives a.tar.zst"
@@ -210,14 +254,21 @@ else
   echo "skip  zstd not installed"
 fi
 
-# Lists an archive's names and checks that it extracts to the original tree.
+# Checks that a signed ZIP container stays valid (and extracts to tree for a.zip).
+zip_tools_ok() {
+  unzip -tq "$1" >/dev/null || return 1
+  if [ "$1" = a.zip ]; then
+    rm -rf extracted && mkdir extracted
+    unzip -qo "$1" -d extracted || return 1
+    rm -rf extracted/META-INF
+    diff -r tree extracted/tree
+  fi
+}
+
+# Lists a TAR archive's names and checks that it extracts to the original tree.
 archive_tools_ok() {
   rm -rf extracted && mkdir extracted
-  case "$1" in
-    *.zip) unzip -tq "$1" >/dev/null && unzip -qo "$1" -d extracted || return 1
-           rm -rf extracted/META-INF ;;
-    *) tar xf "$1" -C extracted || return 1 ;;
-  esac
+  tar xf "$1" -C extracted || return 1
   diff -r tree extracted/tree
 }
 
@@ -247,6 +298,7 @@ for f in $media_files; do
   "$BIN" verify "$f" | sed 's/^/      /'
   if [ -n "$media" ]; then check "decodes $f" ffmpeg -v error -i "$f" -f null -
   else echo "skip  ffmpeg cannot decode $f"; fi
+  case "$f" in *.zip|*.epub|*.docx|*.odt|*.oxps) check "zip tools accept signed $f" zip_tools_ok "$f" ;; esac
   refuse "double sign refused $f" "$BIN" sign "$f"
   check  "signing keeps media $f" test "$(decoded "$f")" = "$media"
   cp "$f" "tamper-$f"
